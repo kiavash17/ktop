@@ -6,14 +6,14 @@ A lightweight terminal dashboard for NVIDIA compute jobs.
 
 ```text
 +------------------------------------------------------------------------+
-| GPU  A100      UTIL  29%   VRAM  12.3/40.0G   TEMP  40C               |
-| POWER  102/400W        CLOCK  1410MHz                                  |
+| GPU    A100            UTIL   37%    VRAM   7.2/40.0G    TEMP   46C    |
+| POWER  96/400W         CLOCK  1215MHz                                  |
 +------------------------------------------------------------------------+
-| SMACT  8.6%    SMOCC  1.7%    TENSOR  0.0%    DRAM  3.5%             |
+| SMACT  5.9%            SMOCC  0.4%    TENSOR  1.9%    DRAM   4.4%      |
 +------------------------------------------------------------------------+
-| CPU    195% / 1200%          RAM    5.9/83.5G                          |
+| CPU    169% / 1200%    RAM    5.7/83.5G                                |
 +------------------------------------------------------------------------+
-| I/O    READ   0 B/s          WRITE   303.8 KB/s                        |
+| I/O    READ   0 B/s           WRITE   0 B/s                            |
 +------------------------------------------------------------------------+
 ```
 
@@ -36,6 +36,28 @@ To uninstall:
 ```bash
 sudo rm /usr/local/bin/ktop
 ```
+
+## Usage
+
+```text
+usage: ktop [-h] [-v] [-i SECONDS] [-g INDEX]
+
+options:
+  -h, --help            show this help message and exit
+  -v, --version         show program's version number and exit
+  -i SECONDS, --interval SECONDS
+                        refresh interval in seconds (default: 1.0)
+  -g INDEX, --gpu INDEX
+                        index of the GPU to monitor (default: 0)
+```
+
+```bash
+ktop                  # defaults: GPU 0, refresh every second
+ktop --interval 0.5   # faster refresh
+ktop --gpu 1          # monitor the second GPU
+```
+
+Press `Ctrl-C` to quit.
 
 Or install manually:
 
@@ -60,13 +82,26 @@ alongside the basic system metrics needed to quickly see whether a workload is G
 
 ## Requirements
 
+Required:
+
 - Linux
 - Python 3
 - NVIDIA GPU and driver
 - `nvidia-smi`
-- NVIDIA DCGM (`dcgmi`)
 
-DCGM's host engine must be running:
+Optional:
+
+- NVIDIA DCGM (`dcgmi`) — for the SMACT / SMOCC / TENSOR / DRAM row
+
+Without DCGM, `ktop` still runs; the profiling row reads `unavailable`
+along with a hint about what to do:
+
+```text
+| DCGM   unavailable — run: sudo nv-hostengine                           |
+```
+
+`ktop` tries to start the host engine itself, but never asks for
+privileges. If it can't, start it yourself:
 
 ```bash
 sudo nv-hostengine
@@ -113,6 +148,8 @@ The goal is to make bottlenecks visually obvious without needing to read every n
 Early release.
 
 `ktop` is intentionally focused on Linux systems with NVIDIA GPUs and DCGM. It is not intended to be a general-purpose replacement for `htop` or `btop`.
+
+It shows one GPU at a time; use `--gpu` to pick which one.
 
 ## License
 

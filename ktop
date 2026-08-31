@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import argparse
 import os
 import re
 import shutil
@@ -7,7 +8,10 @@ import subprocess
 import sys
 import time
 
-REFRESH = 1.0
+VERSION = "0.1.1"
+
+DEFAULT_INTERVAL = 1.0
+DEFAULT_GPU = 0
 
 
 # ─────────────────────────────────────────────
@@ -24,6 +28,8 @@ YELLOW = "\033[1;33m"    # CPU
 BLUE = "\033[1;34m"      # disk I/O
 RED = "\033[1;31m"       # warnings
 DIM = "\033[2m"
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def c(text, color):
@@ -46,21 +52,72 @@ def run(cmd):
 
 
 def strip_ansi(s):
-    return re.sub(r"\x1b\[[0-9;]*m", "", s)
+    return ANSI.sub("", s)
 
 
-def pad(s, width):
-    visible = len(strip_ansi(s))
-    return s + " " * max(0, width - visible)
+def visible_len(s):
+    return len(strip_ansi(s))
+
+
+def clip(s, width):
+    """Truncate to `width` visible characters, keeping color codes intact."""
+
+    if visible_len(s) <= width:
+        return s
+
+    out = []
+    shown = 0
+    i = 0
+
+    while i < len(s):
+        match = ANSI.match(s, i)
+
+        if match:
+            out.append(match.group())
+            i = match.end()
+            continue
+
+        if shown >= width:
+            break
+
+        out.append(s[i])
+        shown += 1
+        i += 1
+
+    return "".join(out) + RESET
+
+
+def cell(s, width):
+    """
+    Pad or truncate to exactly `width` visible characters.
+
+    Content is clipped one short of `width` so that a full cell still
+    leaves a gutter before the next column.
+    """
+
+    s = clip(s, max(0, width - 1))
+
+    return s + " " * (width - visible_len(s))
 
 
 # ─────────────────────────────────────────────
 # GPU / NVIDIA-SMI
 # ─────────────────────────────────────────────
 
-def gpu_stats():
+def number(text):
+    """Parse one nvidia-smi field. Fields such as power.draw report [N/A]."""
+
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def gpu_stats(index):
     out = run([
         "nvidia-smi",
+        "-i",
+        str(index),
         "--query-gpu="
         "name,utilization.gpu,memory.used,memory.total,"
         "power.draw,power.limit,temperature.gpu,clocks.sm",
@@ -78,32 +135,109 @@ def gpu_stats():
     name, util, memu, memt, power, power_limit, temp, clock = parts
 
     name = name.replace("NVIDIA ", "")
+    name = name.replace("GeForce ", "")
     name = re.sub(r"-SXM\d.*$", "", name)
     name = re.sub(r"-PCIe.*$", "", name)
 
-    try:
-        return {
-            "name": name,
-            "util": float(util),
-            "mem_used": float(memu),
-            "mem_total": float(memt),
-            "power": float(power),
-            "power_limit": float(power_limit),
-            "temp": float(temp),
-            "clock": float(clock),
-        }
-    except ValueError:
+    mem_used = number(memu)
+    mem_total = number(memt)
+
+    # Name and memory carry the row. The rest report [N/A] on plenty of
+    # cards, so let those degrade to "n/a" instead of blanking the panel.
+    if not name or mem_used is None or mem_total is None:
         return None
+
+    return {
+        "name": name,
+        "util": number(util),
+        "mem_used": mem_used,
+        "mem_total": mem_total,
+        "power": number(power),
+        "power_limit": number(power_limit),
+        "temp": number(temp),
+        "clock": number(clock),
+    }
+
+
+def fmt(value, suffix="", digits=0):
+    if value is None:
+        return "n/a"
+
+    return f"{value:.{digits}f}{suffix}"
+
+
+def fmt_pair(used, total, suffix):
+    if used is None and total is None:
+        return "n/a"
+
+    return f"{fmt(used)}/{fmt(total, suffix)}"
 
 
 # ─────────────────────────────────────────────
 # DCGM
 # ─────────────────────────────────────────────
 
-def dcgm_stats():
+def ensure_dcgm():
+    """
+    Make a best-effort attempt to make DCGM available.
+
+    Behavior:
+      1. If dcgmi already works, do nothing.
+      2. If nv-hostengine exists, try starting it without sudo.
+      3. Retry DCGM.
+      4. If it still fails, continue without DCGM and return a useful hint.
+
+    ktop never prompts for privileges.
+    """
+
+    if not shutil.which("dcgmi"):
+        return False, "dcgmi not installed"
+
+    # Is the host engine already reachable?
+    result = subprocess.run(
+        ["dcgmi", "discovery", "-l"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    if result.returncode == 0:
+        return True, None
+
+    # DCGM exists but isn't reachable. Try self-healing.
+    if not shutil.which("nv-hostengine"):
+        return False, "nv-hostengine not found"
+
+    try:
+        subprocess.run(
+            ["nv-hostengine"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+    time.sleep(0.5)
+
+    # Retry after attempting startup.
+    result = subprocess.run(
+        ["dcgmi", "discovery", "-l"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    if result.returncode == 0:
+        return True, None
+
+    return False, "run: sudo nv-hostengine"
+
+
+def dcgm_stats(index):
     out = run([
         "dcgmi",
         "dmon",
+        "-i",
+        str(index),
         "-e",
         "1002,1003,1004,1005",
         "-c",
@@ -113,7 +247,11 @@ def dcgm_stats():
     for line in out.splitlines():
         fields = line.split()
 
-        if len(fields) >= 6 and fields[0] == "GPU" and fields[1] == "0":
+        if (
+            len(fields) >= 6
+            and fields[0] == "GPU"
+            and fields[1] == str(index)
+        ):
             try:
                 return {
                     "smact": float(fields[2]) * 100,
@@ -173,7 +311,7 @@ def memory_stats():
             info[key] = int(value.strip().split()[0])
 
     total = info["MemTotal"] / 1024 / 1024
-    available = info["MemAvailable"] / 1024 / 1024
+    available = info.get("MemAvailable", info.get("MemFree", 0)) / 1024 / 1024
     used = total - available
 
     return used, total
@@ -256,10 +394,13 @@ def format_rate(bps):
 # ─────────────────────────────────────────────
 
 def temp_color(temp):
+    if temp is None:
+        return CYAN
     if temp >= 85:
         return RED
     if temp >= 75:
         return YELLOW
+
     return CYAN
 
 
@@ -282,10 +423,24 @@ def memory_color(used, total):
 # ─────────────────────────────────────────────
 
 WIDTH = 74
+INNER = WIDTH - 4                          # room between "| " and " |"
 RULE = "+" + "-" * (WIDTH - 2) + "+"
 
+# Every row is LABEL + VALUE first, so the second column starts at the
+# same offset on every line of the dashboard.
+LABEL = 7
+VALUE = 16
 
-def draw(cpu, threads, ram, gpu, dcgm, io):
+
+def row(*cells):
+    """Render one bordered line, exactly WIDTH characters wide."""
+
+    body = clip("".join(cells), INNER)
+
+    return "| " + body + " " * (INNER - visible_len(body)) + " |"
+
+
+def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
     # Return cursor home and clear terminal
     sys.stdout.write("\033[H\033[2J")
 
@@ -299,79 +454,61 @@ def draw(cpu, threads, ram, gpu, dcgm, io):
             gpu["mem_total"],
         )
 
-        name = c(gpu["name"], GREEN)
-        util = c(f"{gpu['util']:.0f}%", GREEN)
-
-        vram = c(
+        vram = (
             f"{gpu['mem_used'] / 1024:.1f}/"
-            f"{gpu['mem_total'] / 1024:.1f}G",
-            vram_color,
+            f"{gpu['mem_total'] / 1024:.1f}G"
         )
 
-        temp = c(
-            f"{gpu['temp']:.0f}C",
-            temp_color(gpu["temp"]),
-        )
+        print(row(
+            cell(c("GPU", CYAN), LABEL),
+            cell(c(gpu["name"], GREEN), VALUE),
+            cell(c("UTIL", CYAN), 7),
+            cell(c(fmt(gpu["util"], "%"), GREEN), 7),
+            cell(c("VRAM", CYAN), 7),
+            cell(c(vram, vram_color), 13),
+            cell(c("TEMP", CYAN), 7),
+            cell(c(fmt(gpu["temp"], "C"), temp_color(gpu["temp"])), 6),
+        ))
 
-        print(
-            "| "
-            + pad(c("GPU", CYAN), 5)
-            + pad(name, 10)
-            + pad(c("UTIL", CYAN), 6)
-            + pad(util, 8)
-            + pad(c("VRAM", CYAN), 6)
-            + pad(vram, 15)
-            + pad(c("TEMP", CYAN), 6)
-            + pad(temp, 6)
-            + "|"
-        )
-
-        power = f"{gpu['power']:.0f}/{gpu['power_limit']:.0f}W"
-        clock = f"{gpu['clock']:.0f}MHz"
-
-        print(
-            "| "
-            + pad(c("POWER", CYAN), 7)
-            + pad(power, 15)
-            + pad(c("CLOCK", CYAN), 7)
-            + pad(clock, 14)
-            + " " * 27
-            + "|"
-        )
+        print(row(
+            cell(c("POWER", CYAN), LABEL),
+            cell(fmt_pair(gpu["power"], gpu["power_limit"], "W"), VALUE),
+            cell(c("CLOCK", CYAN), 7),
+            cell(fmt(gpu["clock"], "MHz"), 13),
+        ))
 
     else:
-        print(
-            "| "
-            + pad(c("GPU", CYAN), 6)
-            + pad(c("unavailable", DIM), WIDTH - 10)
-            + "|"
-        )
+        print(row(
+            cell(c("GPU", CYAN), LABEL),
+            c("unavailable", DIM),
+        ))
 
     print(c(RULE, CYAN))
 
     # ── DCGM ─────────────────────────────────
 
     if dcgm:
-        print(
-            "| "
-            + pad(c("SMACT", CYAN), 7)
-            + pad(c(f"{dcgm['smact']:.1f}%", GREEN), 9)
-            + pad(c("SMOCC", CYAN), 7)
-            + pad(c(f"{dcgm['smocc']:.1f}%", GREEN), 9)
-            + pad(c("TENSOR", CYAN), 8)
-            + pad(c(f"{dcgm['tensor']:.1f}%", GREEN), 9)
-            + pad(c("DRAM", CYAN), 6)
-            + pad(c(f"{dcgm['dram']:.1f}%", MAGENTA), 8)
-            + "|"
-        )
+        print(row(
+            cell(c("SMACT", CYAN), LABEL),
+            cell(c(f"{dcgm['smact']:.1f}%", GREEN), VALUE),
+            cell(c("SMOCC", CYAN), 7),
+            cell(c(f"{dcgm['smocc']:.1f}%", GREEN), 8),
+            cell(c("TENSOR", CYAN), 8),
+            cell(c(f"{dcgm['tensor']:.1f}%", GREEN), 8),
+            cell(c("DRAM", CYAN), 7),
+            cell(c(f"{dcgm['dram']:.1f}%", MAGENTA), 8),
+        ))
 
     else:
-        print(
-            "| "
-            + pad(c("DCGM", CYAN), 7)
-            + pad(c("unavailable", DIM), WIDTH - 11)
-            + "|"
-        )
+        message = "unavailable"
+
+        if dcgm_hint:
+            message += f" — {dcgm_hint}"
+
+        print(row(
+            cell(c("DCGM", CYAN), LABEL),
+            c(message, DIM),
+        ))
 
     print(c(RULE, CYAN))
 
@@ -379,25 +516,18 @@ def draw(cpu, threads, ram, gpu, dcgm, io):
 
     ram_used, ram_total = ram
 
-    cpu_text = c(
-        f"{cpu:.0f}% / {threads * 100}%",
-        YELLOW,
-    )
-
-    ram_text = c(
-        f"{ram_used:.1f}/{ram_total:.1f}G",
-        memory_color(ram_used, ram_total),
-    )
-
-    print(
-        "| "
-        + pad(c("CPU", CYAN), 6)
-        + pad(cpu_text, 22)
-        + pad(c("RAM", CYAN), 6)
-        + pad(ram_text, 17)
-        + " " * 19
-        + "|"
-    )
+    print(row(
+        cell(c("CPU", CYAN), LABEL),
+        cell(c(f"{cpu:.0f}% / {threads * 100}%", YELLOW), VALUE),
+        cell(c("RAM", CYAN), 7),
+        cell(
+            c(
+                f"{ram_used:.1f}/{ram_total:.1f}G",
+                memory_color(ram_used, ram_total),
+            ),
+            15,
+        ),
+    ))
 
     print(c(RULE, CYAN))
 
@@ -405,44 +535,108 @@ def draw(cpu, threads, ram, gpu, dcgm, io):
 
     read_bps, write_bps = io
 
-    print(
-        "| "
-        + pad(c("I/O", BLUE), 6)
-        + pad(c("READ", CYAN), 7)
-        + pad(c(format_rate(read_bps), BLUE), 18)
-        + pad(c("WRITE", CYAN), 8)
-        + pad(c(format_rate(write_bps), BLUE), 18)
-        + " " * 13
-        + "|"
-    )
+    print(row(
+        cell(c("I/O", BLUE), LABEL),
+        cell(c("READ", CYAN), 7),
+        cell(c(format_rate(read_bps), BLUE), VALUE),
+        cell(c("WRITE", CYAN), 8),
+        cell(c(format_rate(write_bps), BLUE), VALUE),
+    ))
 
     print(c(RULE, CYAN))
 
     print(
-        c("Ctrl-C", DIM)
-        + c("  quit", DIM)
+        c("Ctrl-C  quit", DIM)
+        + c(f"    gpu {index}    {interval:g}s", DIM)
     )
+
+
+# ─────────────────────────────────────────────
+# CLI
+# ─────────────────────────────────────────────
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="ktop",
+        description=(
+            "A lightweight terminal dashboard for NVIDIA compute jobs."
+        ),
+        epilog="Press Ctrl-C to quit.",
+    )
+
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=f"ktop {VERSION}",
+    )
+
+    parser.add_argument(
+        "-i",
+        "--interval",
+        type=float,
+        default=DEFAULT_INTERVAL,
+        metavar="SECONDS",
+        help=f"refresh interval in seconds (default: {DEFAULT_INTERVAL})",
+    )
+
+    parser.add_argument(
+        "-g",
+        "--gpu",
+        type=int,
+        default=DEFAULT_GPU,
+        metavar="INDEX",
+        help=f"index of the GPU to monitor (default: {DEFAULT_GPU})",
+    )
+
+    args = parser.parse_args(argv)
+
+    if args.interval <= 0:
+        parser.error("--interval must be greater than 0")
+
+    if args.gpu < 0:
+        parser.error("--gpu must be 0 or greater")
+
+    return args
 
 
 # ─────────────────────────────────────────────
 # MAIN
 # ─────────────────────────────────────────────
 
-def main():
-    if not sys.stdout.isatty():
-        print("ktop: interactive terminal required")
-        return 1
+def main(argv=None):
+    args = parse_args(argv)
 
     if not shutil.which("nvidia-smi"):
-        print("ktop: nvidia-smi not found")
+        print(
+            "ktop: nvidia-smi not found\n"
+            "      ktop needs an NVIDIA driver and nvidia-smi on PATH",
+            file=sys.stderr,
+        )
         return 1
+
+    if not sys.stdout.isatty():
+        print("ktop: interactive terminal required", file=sys.stderr)
+        return 1
+
+    index = args.gpu
+
+    if gpu_stats(index) is None:
+        print(
+            f"ktop: GPU {index} not available\n"
+            "      check available GPUs with: nvidia-smi -L",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Missing or unreachable DCGM is not fatal; the dashboard says so.
+    dcgm_ready, dcgm_hint = ensure_dcgm()
 
     previous_cpu = read_cpu()
     previous_disk = read_diskstats()
+    previous_time = time.monotonic()
 
     time.sleep(0.25)
-
-    previous_time = time.monotonic()
 
     # Hide terminal cursor
     sys.stdout.write("\033[?25l")
@@ -465,19 +659,24 @@ def main():
 
             previous_time = now
 
+            dcgm = dcgm_stats(index) if dcgm_ready else None
+
             draw(
                 cpu=cpu,
                 threads=threads,
                 ram=memory_stats(),
-                gpu=gpu_stats(),
-                dcgm=dcgm_stats(),
+                gpu=gpu_stats(index),
+                dcgm=dcgm,
                 io=(read_bps, write_bps),
+                index=index,
+                interval=args.interval,
+                dcgm_hint=dcgm_hint,
             )
 
             elapsed = time.monotonic() - start
 
-            if elapsed < REFRESH:
-                time.sleep(REFRESH - elapsed)
+            if elapsed < args.interval:
+                time.sleep(args.interval - elapsed)
 
     except KeyboardInterrupt:
         pass
