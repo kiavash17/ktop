@@ -148,9 +148,9 @@ derived from the numbers above it:
 | Verdict | Meaning |
 |---|---|
 | `idle` | Nothing is running |
-| `compute-bound` | SMs saturated; this is the good case |
+| `gpu-compute` | GPU SMs saturated; this is the good case |
 | `tensor-bound` | Saturating tensor cores; also the good case |
-| `memory-bound` | HBM bandwidth is the limit |
+| `vram-bandwidth` | GPU memory *bandwidth* is the limit (not capacity) |
 | `occupancy-limited` | SMs busy but starved of warps — kernels too small |
 | `cpu-bound` | Host cannot keep the GPU fed (all cores, or one pinned core) |
 | `io-bound` | Disk cannot keep the GPU fed |

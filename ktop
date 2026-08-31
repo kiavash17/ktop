@@ -424,6 +424,10 @@ def classify(gpu, dcgm, cpu, threads, io):
     Returns (verdict, detail, color). This is a heuristic over the same
     numbers shown above it, not a profiler. It is meant to point at the
     right suspect, not to be authoritative.
+
+    Verdict names say GPU or VRAM explicitly where the dashboard also
+    shows a host equivalent, so "gpu-compute" is never read as the CPU
+    row and "vram-bandwidth" is never read as the RAM row.
     """
 
     # utilization.gpu alone cannot tell a busy GPU from a stalled one,
@@ -451,7 +455,7 @@ def classify(gpu, dcgm, cpu, threads, io):
     # The GPU is genuinely busy. Name whichever pipe is the limit.
     if smact >= SMACT_BUSY:
         if dram >= DRAM_BOUND:
-            return "memory-bound", "HBM bandwidth is the limit", MAGENTA
+            return "vram-bandwidth", "GPU memory bandwidth is the limit", MAGENTA
 
         if tensor >= TENSOR_BOUND:
             return "tensor-bound", "saturating tensor cores", GREEN
@@ -459,7 +463,7 @@ def classify(gpu, dcgm, cpu, threads, io):
         if smocc < SMOCC_LOW:
             return "occupancy-limited", "kernels too small to fill SMs", YELLOW
 
-        return "compute-bound", "SMs saturated", GREEN
+        return "gpu-compute", "GPU SMs saturated", GREEN
 
     # The GPU is not busy. Work out what is holding it up.
     if io_bps >= IO_BOUND:
