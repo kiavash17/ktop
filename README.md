@@ -17,6 +17,34 @@ A lightweight terminal dashboard for NVIDIA compute jobs.
 +------------------------------------------------------------------------+
 ```
 
+## Install
+
+One-line install:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kiavash17/ktop/main/ktop -o /tmp/ktop && sudo install -m 755 /tmp/ktop /usr/local/bin/ktop
+```
+
+Then run:
+
+```bash
+ktop
+```
+
+To uninstall:
+
+```bash
+sudo rm /usr/local/bin/ktop
+```
+
+Or install manually:
+
+```bash
+git clone https://github.com/kiavash17/ktop.git
+cd ktop
+sudo install -m 755 ktop /usr/local/bin/ktop
+```
+
 ## Why?
 
 `nvidia-smi` GPU utilization alone can be misleading when diagnosing compute workloads.
@@ -26,7 +54,7 @@ A lightweight terminal dashboard for NVIDIA compute jobs.
 - **SMACT** — SM activity
 - **SMOCC** — SM occupancy
 - **TENSOR** — Tensor Core activity
-- **DRAM** — device memory activity
+- **DRAM** — GPU memory activity
 
 alongside the basic system metrics needed to quickly see whether a workload is GPU-, CPU-, memory-, or I/O-heavy.
 
@@ -50,36 +78,6 @@ Verify DCGM can see your GPU:
 dcgmi discovery -l
 ```
 
-## Install
-
-Clone the repository:
-
-```bash
-git clone https://github.com/kiavash17/ktop.git
-cd ktop
-```
-
-Run directly:
-
-```bash
-chmod +x ktop
-./ktop
-```
-
-Or install it system-wide:
-
-```bash
-sudo install -m 755 ktop /usr/local/bin/ktop
-```
-
-Then run from anywhere:
-
-```bash
-ktop
-```
-
-Press `Ctrl-C` to exit.
-
 ## Metrics
 
 | Metric | Meaning |
@@ -97,9 +95,24 @@ Press `Ctrl-C` to exit.
 | RAM | Host memory used / total |
 | I/O | Aggregate block-device read/write throughput |
 
+## Color semantics
+
+`ktop` uses consistent colors so the display becomes readable at a glance:
+
+- **Green** — GPU compute activity
+- **Magenta** — memory
+- **Yellow** — CPU
+- **Blue** — disk I/O
+- **Cyan** — labels and neutral hardware information
+- **Red** — warning conditions
+
+The goal is to make bottlenecks visually obvious without needing to read every number.
+
 ## Status
 
-Early release. Currently focused intentionally on Linux systems with NVIDIA GPUs and DCGM.
+Early release.
+
+`ktop` is intentionally focused on Linux systems with NVIDIA GPUs and DCGM. It is not intended to be a general-purpose replacement for `htop` or `btop`.
 
 ## License
 
