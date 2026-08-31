@@ -6,16 +6,22 @@ A lightweight terminal dashboard for NVIDIA compute jobs.
 
 ```text
 +------------------------------------------------------------------------+
-| GPU    A100            UTIL   37%    VRAM   7.2/40.0G    TEMP   46C    |
-| POWER  96/400W         CLOCK  1215MHz                                  |
+| GPU    A100            UTIL   98%    VRAM   25.3/40.0G   TEMP   51C    |
+| POWER  162/400W        CLOCK  1410MHz                                  |
 +------------------------------------------------------------------------+
-| SMACT  5.9%            SMOCC  0.4%    TENSOR  1.9%    DRAM   4.4%      |
+| SMACT  47.5%           SMOCC  4.1%    TENSOR  12.2%   DRAM   39.7%     |
 +------------------------------------------------------------------------+
-| CPU    169% / 1200%    RAM    5.7/83.5G                                |
+| CPU    286% / 1200%    RAM    7.2/83.5G                                |
 +------------------------------------------------------------------------+
-| I/O    READ   0 B/s           WRITE   0 B/s                            |
+| I/O    READ   0 B/s           WRITE   31.6 MB/s                        |
++------------------------------------------------------------------------+
+| BOTTLENECK  sync-bound          gaps between kernel launches           |
 +------------------------------------------------------------------------+
 ```
+
+That frame is the reason `ktop` exists. `nvidia-smi` reports **98%
+utilization**, but SMACT says the SMs were actually active **47.5%** of
+the time — the GPU spent half the interval waiting.
 
 ## Install
 
@@ -80,6 +86,9 @@ sudo install -m 755 ktop /usr/local/bin/ktop
 
 alongside the basic system metrics needed to quickly see whether a workload is GPU-, CPU-, memory-, or I/O-heavy.
 
+It then goes one step further and names the likely bottleneck — see
+[Bottleneck classification](#bottleneck-classification).
+
 ## Requirements
 
 Required:
@@ -129,6 +138,54 @@ dcgmi discovery -l
 | CPU | Aggregate CPU utilization; 1200% = all 12 logical CPUs busy |
 | RAM | Host memory used / total |
 | I/O | Aggregate block-device read/write throughput |
+| BOTTLENECK | Heuristic guess at what is limiting throughput |
+
+## Bottleneck classification
+
+The bottom row is a guess at what is actually limiting throughput,
+derived from the numbers above it:
+
+| Verdict | Meaning |
+|---|---|
+| `idle` | Nothing is running |
+| `compute-bound` | SMs saturated; this is the good case |
+| `tensor-bound` | Saturating tensor cores; also the good case |
+| `memory-bound` | HBM bandwidth is the limit |
+| `occupancy-limited` | SMs busy but starved of warps — kernels too small |
+| `cpu-bound` | Host cannot keep the GPU fed (all cores, or one pinned core) |
+| `io-bound` | Disk cannot keep the GPU fed |
+| `underutilized` | GPU is mostly idle |
+| `sync-bound` | Nothing is saturated — the dependency chain is the limit |
+
+`sync-bound` is the interesting one. A bottleneck does not have to appear
+as 100% of any resource. When the shape of the work is:
+
+```text
+host prepares a chunk
+      ↓
+GPU runs briefly
+      ↓
+wait / synchronize
+      ↓
+host prepares the next chunk
+```
+
+then neither the CPU nor the GPU is saturated, yet throughput is still
+capped by the sequence. That shows up as middling SMACT with low DRAM,
+idle disk, and unsaturated CPU — which is exactly what the classifier
+looks for. Usual suspects are small batches, many short kernels,
+host-device synchronization, or an algorithm without much parallelism to
+expose.
+
+**This is a heuristic, not a profiler.** It reads the same one-second
+samples shown above it and points at a suspect. The thresholds live at
+the top of the classifier section in the script and are meant to be tuned
+against real runs. For a real answer, reach for Nsight Systems.
+
+Note that `TENSOR` near zero is not itself a problem: an fp32 or
+non-matmul workload will sit near zero there while running perfectly
+well. The classifier treats tensor activity as a descriptor of the
+workload, not as evidence of a bottleneck.
 
 ## Color semantics
 

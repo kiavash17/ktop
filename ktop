@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 DEFAULT_INTERVAL = 1.0
 DEFAULT_GPU = 0
@@ -390,6 +390,101 @@ def format_rate(bps):
 
 
 # ─────────────────────────────────────────────
+# BOTTLENECK CLASSIFICATION
+# ─────────────────────────────────────────────
+
+# A bottleneck does not have to show up as 100% of anything. When the
+# limit is the dependency chain itself — host prepares a chunk, GPU runs
+# briefly, everyone waits — no single resource looks saturated. These
+# thresholds separate "nothing is busy" from "something is the limit".
+#
+# They are starting points, not measurements. Tune them against real runs.
+
+SMACT_IDLE = 5.0          # below this the GPU is doing essentially nothing
+SMACT_LOW = 10.0          # SMs almost never active
+SMACT_BUSY = 80.0         # SMs active nearly all the time
+
+SMOCC_LOW = 20.0          # few warps resident while the SMs are active
+DRAM_BOUND = 60.0         # memory interface is the limit
+DRAM_LOW = 25.0
+TENSOR_BOUND = 40.0       # tensor pipes are the limit
+
+CPU_SATURATED = 85.0      # percent of every core
+CPU_SERIAL_LO = 85.0      # roughly one core pinned: GIL / serial host code
+CPU_SERIAL_HI = 135.0
+
+IO_BOUND = 200 * 1024**2  # bytes/sec sustained
+VRAM_HEADROOM = 0.5       # room to grow the batch
+
+
+def classify(gpu, dcgm, cpu, threads, io):
+    """
+    Best-effort guess at what is limiting throughput.
+
+    Returns (verdict, detail, color). This is a heuristic over the same
+    numbers shown above it, not a profiler. It is meant to point at the
+    right suspect, not to be authoritative.
+    """
+
+    # utilization.gpu alone cannot tell a busy GPU from a stalled one,
+    # which is the whole reason ktop reads DCGM. Without it, say so.
+    if dcgm is None:
+        return "unavailable", "needs DCGM to classify", DIM
+
+    smact = dcgm["smact"]
+    smocc = dcgm["smocc"]
+    tensor = dcgm["tensor"]
+    dram = dcgm["dram"]
+
+    cpu_percent = cpu / max(1, threads)     # machine-wide, 0-100
+    io_bps = io[0] + io[1]
+
+    vram_ratio = 0.0
+
+    if gpu and gpu["mem_total"]:
+        vram_ratio = gpu["mem_used"] / gpu["mem_total"]
+
+    # Nothing running at all.
+    if smact < SMACT_IDLE and cpu_percent < 10.0 and io_bps < IO_BOUND:
+        return "idle", "no active workload", DIM
+
+    # The GPU is genuinely busy. Name whichever pipe is the limit.
+    if smact >= SMACT_BUSY:
+        if dram >= DRAM_BOUND:
+            return "memory-bound", "HBM bandwidth is the limit", MAGENTA
+
+        if tensor >= TENSOR_BOUND:
+            return "tensor-bound", "saturating tensor cores", GREEN
+
+        if smocc < SMOCC_LOW:
+            return "occupancy-limited", "kernels too small to fill SMs", YELLOW
+
+        return "compute-bound", "SMs saturated", GREEN
+
+    # The GPU is not busy. Work out what is holding it up.
+    if io_bps >= IO_BOUND:
+        return "io-bound", "disk cannot feed the GPU", BLUE
+
+    if cpu_percent >= CPU_SATURATED:
+        return "cpu-bound", "host cannot keep up", YELLOW
+
+    if CPU_SERIAL_LO <= cpu <= CPU_SERIAL_HI:
+        return "cpu-bound", "one core pinned; serial host code", YELLOW
+
+    if smact < SMACT_LOW:
+        return "underutilized", "GPU mostly idle", RED
+
+    # Middling SMACT with nothing else saturated: the sequence itself is
+    # the limit — small launches, host syncs, or too little parallelism.
+    detail = "gaps between kernel launches"
+
+    if dram < DRAM_LOW and vram_ratio < VRAM_HEADROOM:
+        detail = "launch gaps; VRAM headroom for batch"
+
+    return "sync-bound", detail, RED
+
+
+# ─────────────────────────────────────────────
 # STATUS COLORS
 # ─────────────────────────────────────────────
 
@@ -541,6 +636,24 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
         cell(c(format_rate(read_bps), BLUE), VALUE),
         cell(c("WRITE", CYAN), 8),
         cell(c(format_rate(write_bps), BLUE), VALUE),
+    ))
+
+    print(c(RULE, CYAN))
+
+    # ── BOTTLENECK ───────────────────────────
+
+    verdict, detail, verdict_color = classify(
+        gpu=gpu,
+        dcgm=dcgm,
+        cpu=cpu,
+        threads=threads,
+        io=io,
+    )
+
+    print(row(
+        cell(c("BOTTLENECK", CYAN), 12),
+        cell(c(verdict, verdict_color), 20),
+        cell(c(detail, DIM), 38),
     ))
 
     print(c(RULE, CYAN))
