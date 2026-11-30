@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 
 import argparse
+import contextlib
+import io
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
+import tty
 
 VERSION = "0.1.2"
 
@@ -115,26 +121,58 @@ def number(text):
         return None
 
 
+GPU_FIELDS = (
+    "name,utilization.gpu,memory.used,memory.total,"
+    "power.draw,power.limit,temperature.gpu,clocks.sm"
+)
+
+# Why clocks are being held down. Named per reason because decoding the
+# summary bitmask differs between drivers. Some drivers call these
+# clocks_event_reasons instead, and nvidia-smi rejects the whole query
+# over one bad field -- so a failure disables just these, permanently.
+THROTTLE_FIELDS = (
+    "clocks_throttle_reasons.hw_thermal_slowdown,"
+    "clocks_throttle_reasons.sw_thermal_slowdown,"
+    "clocks_throttle_reasons.sw_power_cap,"
+    "clocks_throttle_reasons.hw_power_brake_slowdown"
+)
+
+_throttle_supported = True
+
+
 def gpu_stats(index):
-    out = run([
-        "nvidia-smi",
-        "-i",
-        str(index),
-        "--query-gpu="
-        "name,utilization.gpu,memory.used,memory.total,"
-        "power.draw,power.limit,temperature.gpu,clocks.sm",
-        "--format=csv,noheader,nounits",
-    ])
+    global _throttle_supported
+
+    def query(fields):
+        return run([
+            "nvidia-smi",
+            "-i",
+            str(index),
+            "--query-gpu=" + fields,
+            "--format=csv,noheader,nounits",
+        ])
+
+    out = ""
+
+    if _throttle_supported:
+        out = query(GPU_FIELDS + "," + THROTTLE_FIELDS)
+
+        if not out:
+            # This driver names them differently; stop asking.
+            _throttle_supported = False
+
+    if not out:
+        out = query(GPU_FIELDS)
 
     if not out:
         return None
 
     parts = [x.strip() for x in out.splitlines()[0].split(",")]
 
-    if len(parts) != 8:
+    if len(parts) < 8:
         return None
 
-    name, util, memu, memt, power, power_limit, temp, clock = parts
+    name, util, memu, memt, power, power_limit, temp, clock = parts[:8]
 
     name = name.replace("NVIDIA ", "")
     name = name.replace("GeForce ", "")
@@ -151,6 +189,7 @@ def gpu_stats(index):
 
     return {
         "name": name,
+        "throttle": parse_throttle(parts[8:]),
         "util": number(util),
         "mem_used": mem_used,
         "mem_total": mem_total,
@@ -159,6 +198,110 @@ def gpu_stats(index):
         "temp": number(temp),
         "clock": number(clock),
     }
+
+
+def gpu_processes(index):
+    """GPU processes, largest VRAM first: [(pid, MiB, cmd, sm_percent)]."""
+    out = run([
+        "nvidia-smi",
+        "-i",
+        str(index),
+        "--query-compute-apps=pid,used_memory",
+        "--format=csv,noheader,nounits",
+    ])
+
+    procs = []
+
+    # VRAM alone cannot tell a process doing work from one merely
+    # holding memory -- the distinction that matters on a shared box.
+    util = gpu_proc_util(index)
+
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+
+        pid = int(parts[0])
+        procs.append((pid, number(parts[1]), command_of(pid), util.get(pid)))
+
+    procs.sort(key=lambda p: p[1] or 0, reverse=True)
+
+    return procs
+
+
+def command_of(pid):
+    """Short command line: paths reduced to their basename."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = f.read().decode(errors="replace").split("\0")
+    except OSError:
+        # e.g. the process lives in another PID namespace (container)
+        return "?"
+
+    argv = [os.path.basename(a) if "/" in a else a for a in argv if a]
+
+    return " ".join(argv) or "?"
+
+
+SPARK = "▁▂▃▄▅▆▇█"
+SPARK_LEN = 8                              # samples shown (doubled when wide)
+HISTORY_LEN = 30                           # samples kept: sparklines,
+                                           # duty cycle, verdict window
+
+
+def sparkline(values, top, length=SPARK_LEN):
+    """Tiny history graph scaled 0..top; fills left to right up to `length`."""
+    bars = ""
+
+    for v in values[-length:]:
+        level = 0 if not top else min(max(v / top, 0), 1)
+        bars += SPARK[round(level * (len(SPARK) - 1))]
+
+    return bars.ljust(length)
+
+
+def parse_throttle(values):
+    """
+    {"thermal": bool, "power": bool}, or None when unknown.
+
+    Thermal and power are kept apart because the fix differs: airflow
+    and placement versus the power limit or the clock ceiling.
+    """
+    if len(values) < 4:
+        return None
+
+    active = [v.strip().lower() == "active" for v in values[:4]]
+
+    return {
+        "thermal": active[0] or active[1],
+        "power": active[2] or active[3],
+    }
+
+
+def gpu_proc_util(index):
+    """{pid: SM percent} from nvidia-smi pmon; empty when unsupported."""
+    out = run([
+        "nvidia-smi",
+        "pmon",
+        "-i",
+        str(index),
+        "-c",
+        "1",
+    ], timeout=3)
+
+    util = {}
+
+    for line in out.splitlines():
+        fields = line.split()
+
+        # gpu pid type sm mem enc dec command; "-" where unavailable
+        if len(fields) < 4 or not fields[1].isdigit():
+            continue
+
+        util[int(fields[1])] = number(fields[3])
+
+    return util
 
 
 def fmt(value, suffix="", digits=0):
@@ -179,7 +322,7 @@ def fmt_pair(used, total, suffix):
 # DCGM
 # ─────────────────────────────────────────────
 
-DCGM_FIELDS = "1002,1003,1004,1005"   # SMACT, SMOCC, TENSOR, DRAM
+DCGM_FIELDS = "1002,1003,1004,1005,1007"   # SMACT SMOCC TENSOR DRAM FP32
 DCGM_PROBE_TIMEOUT = 3                # seconds for any one-shot dcgmi call
 DCGM_RETRY_DELAY = 5                  # seconds between reconnect attempts
 
@@ -193,14 +336,24 @@ def parse_dmon_line(line, index):
         and fields[1] == str(index)
     ):
         try:
-            return {
+            sample = {
                 "smact": float(fields[2]) * 100,
                 "smocc": float(fields[3]) * 100,
                 "tensor": float(fields[4]) * 100,
                 "dram": float(fields[5]) * 100,
+                "fp32": None,
             }
         except ValueError:
+            return None
+
+        # Optional: older DCGM or cards without the FP32 pipe metric
+        # report fewer columns, or N/A. The other four still stand.
+        try:
+            sample["fp32"] = float(fields[6]) * 100
+        except (IndexError, ValueError):
             pass
+
+        return sample
 
     return None
 
@@ -359,32 +512,66 @@ class DcgmStream:
 # ─────────────────────────────────────────────
 
 def read_cpu():
+    """(idle, total) for the machine, plus the same for each logical CPU."""
+    machine = (0, 0)
+    cores = []
+
     with open("/proc/stat") as f:
-        values = list(map(int, f.readline().split()[1:]))
+        for line in f:
+            if not line.startswith("cpu"):
+                break
 
-    idle = values[3] + values[4]
-    total = sum(values)
+            fields = line.split()
+            values = list(map(int, fields[1:]))
 
-    return idle, total
+            idle = values[3] + values[4]           # idle + iowait
+            total = sum(values)
+
+            if fields[0] == "cpu":
+                machine = (idle, total)
+            else:
+                cores.append((idle, total))
+
+    return machine[0], machine[1], cores
 
 
-def cpu_usage(previous):
-    current = read_cpu()
-
+def busy_percent(previous, current):
+    """Percent of one sample window spent not idle, 0-100."""
     idle_delta = current[0] - previous[0]
     total_delta = current[1] - previous[1]
 
     if total_delta <= 0:
-        return 0.0, current
+        return 0.0
 
-    machine_percent = 100.0 * (1.0 - idle_delta / total_delta)
+    return 100.0 * (1.0 - idle_delta / total_delta)
+
+
+def cpu_usage(previous):
+    """
+    (cumulative percent, busiest core percent, cores pegged, sample).
+
+    The cumulative figure alone cannot tell 2 cores at 75% from 1 pegged
+    core beside a half-idle one — both read 150%. The busiest core
+    separates them, and only the second is serial host code.
+    """
+    current = read_cpu()
+
+    machine_percent = busy_percent(previous[:2], current[:2])
 
     threads = os.cpu_count() or 1
 
     # 12 logical CPUs => max 1200%
     cumulative = machine_percent * threads
 
-    return cumulative, current
+    cores = [
+        busy_percent(was, now)
+        for was, now in zip(previous[2], current[2])
+    ]
+
+    busiest = max(cores) if cores else machine_percent
+    pegged = sum(1 for core in cores if core >= CORE_PINNED)
+
+    return cumulative, busiest, pegged, current
 
 
 # ─────────────────────────────────────────────
@@ -497,16 +684,20 @@ SMOCC_LOW = 20.0          # few warps resident while the SMs are active
 DRAM_BOUND = 60.0         # memory interface is the limit
 DRAM_LOW = 25.0
 TENSOR_BOUND = 40.0       # tensor pipes are the limit
+TENSOR_IDLE = 5.0         # tensor cores essentially unused
+FP32_BUSY = 30.0          # FP32 CUDA cores carrying the arithmetic
 
+CPU_WORKING = 10.0        # host doing real work, machine-wide
 CPU_SATURATED = 85.0      # percent of every core
-CPU_SERIAL_LO = 85.0      # roughly one core pinned: GIL / serial host code
-CPU_SERIAL_HI = 135.0
+CORE_PINNED = 90.0        # one logical CPU maxed: GIL / serial host code
 
 IO_BOUND = 200 * 1024**2  # bytes/sec sustained
 VRAM_HEADROOM = 0.5       # room to grow the batch
+VRAM_SQUAT = 0.5          # memory held while the GPU does nothing
 
 
-def classify(gpu, dcgm, cpu, threads, io):
+def classify(gpu, dcgm, cpu, threads, io, cpu_max=0.0, cpu_pegged=0,
+             fp32_shown=False):
     """
     Best-effort guess at what is limiting throughput.
 
@@ -517,6 +708,13 @@ def classify(gpu, dcgm, cpu, threads, io):
     Verdict names say GPU or VRAM explicitly where the dashboard also
     shows a host equivalent, so "gpu-compute" is never read as the CPU
     row and "vram-bandwidth" is never read as the RAM row.
+
+    The detail carries the evidence for the verdict. Every trigger but
+    one reads a number the dashboard already shows -- DRAM, TENSOR,
+    SMOCC, SMACT, CPU, MAXCORE, I/O -- so naming it again would be
+    clutter. FP32 is the exception: it only has a column in the wide
+    layout, so when it is the deciding number and is not on screen
+    (`fp32_shown`), the detail quotes it live.
     """
 
     # utilization.gpu alone cannot tell a busy GPU from a stalled one,
@@ -541,6 +739,18 @@ def classify(gpu, dcgm, cpu, threads, io):
     if smact < SMACT_IDLE and cpu_percent < 10.0 and io_bps < IO_BOUND:
         return "idle", "no active workload", DIM
 
+    # Held-down clocks cap everything measured below, so this outranks
+    # the pipe verdicts. TEMP, POWER and CLOCK are already on screen,
+    # so the detail names the cause rather than repeating a number.
+    throttle = gpu.get("throttle") if gpu else None
+
+    if throttle:
+        if throttle["thermal"]:
+            return "thermal-throttled", "clocks cut by temperature", RED
+
+        if throttle["power"]:
+            return "power-capped", "clocks cut by the power limit", YELLOW
+
     # The GPU is genuinely busy. Name whichever pipe is the limit.
     if smact >= SMACT_BUSY:
         if dram >= DRAM_BOUND:
@@ -552,6 +762,18 @@ def classify(gpu, dcgm, cpu, threads, io):
         if smocc < SMOCC_LOW:
             return "occupancy-limited", "kernels too small to fill SMs", YELLOW
 
+        fp32 = dcgm.get("fp32")
+
+        # Saturated, but on which path? FP32 CUDA cores busy while the
+        # tensor cores idle is the slow ceiling, and it is actionable.
+        if fp32 is not None and fp32 >= FP32_BUSY and tensor < TENSOR_IDLE:
+            detail = "tensor cores idle"
+
+            if not fp32_shown:
+                detail = f"FP32 {fp32:.0f}%; " + detail
+
+            return "gpu-compute", detail, GREEN
+
         return "gpu-compute", "GPU SMs saturated", GREEN
 
     # The GPU is not busy. Work out what is holding it up.
@@ -561,11 +783,34 @@ def classify(gpu, dcgm, cpu, threads, io):
     if cpu_percent >= CPU_SATURATED:
         return "cpu-bound", "host cannot keep up", YELLOW
 
-    if CPU_SERIAL_LO <= cpu <= CPU_SERIAL_HI:
-        return "cpu-bound", "one core pinned; serial host code", YELLOW
+    # Exact, not inferred from the total: cores maxed while the rest sit
+    # idle is host-side work, however many cores the box has. MAXCORE
+    # already shows how many are pegged, so the detail names the cause.
+    if cpu_max >= CORE_PINNED:
+        if cpu_pegged > 1:
+            return "cpu-bound", "host-side work is the limit", YELLOW
+
+        # One core flat out beside idle ones is a different problem from
+        # a busy machine: it is a serial section, not a shortage of CPU.
+        return "serial-bound", "GIL or single-threaded host code", YELLOW
 
     if smact < SMACT_LOW:
-        return "underutilized", "GPU mostly idle", RED
+        # The GPU is not the limit and nothing is saturated. Say where
+        # the time is going instead of restating SMACT.
+        # Memory held by a process doing no GPU work blocks every other
+        # job on the box, so it outranks "where is the time going".
+        if vram_ratio >= VRAM_SQUAT and gpu:
+            held = gpu["mem_used"] / 1024
+
+            if cpu_percent >= CPU_WORKING:
+                return "underutilized", f"{held:.1f}G held; host on CPU", RED
+
+            return "underutilized", f"{held:.1f}G held, GPU unused", RED
+
+        if cpu_percent >= CPU_WORKING:
+            return "underutilized", "host busy on CPU, not GPU", RED
+
+        return "underutilized", "host is not submitting work", RED
 
     # Middling SMACT with nothing else saturated: the sequence itself is
     # the limit — small launches, host syncs, or too little parallelism.
@@ -610,7 +855,15 @@ def memory_color(used, total):
 # DISPLAY
 # ─────────────────────────────────────────────
 
-WIDTH = 74
+# Two fixed layouts, picked from the terminal width every frame:
+#   compact (74 cols): the original layout
+#   wide   (120 cols): POWER/CLOCK join the GPU row and I/O joins the CPU
+#                      row (3 lines shorter), with longer sparklines.
+# Narrower than 74, lines are cut at the terminal edge rather than wrapped.
+COMPACT_WIDTH = 74
+WIDE_WIDTH = 120
+
+WIDTH = COMPACT_WIDTH
 INNER = WIDTH - 4                          # room between "| " and " |"
 RULE = "+" + "-" * (WIDTH - 2) + "+"
 
@@ -618,6 +871,20 @@ RULE = "+" + "-" * (WIDTH - 2) + "+"
 # same offset on every line of the dashboard.
 LABEL = 7
 VALUE = 16
+MAX_PROCS = 3                              # GPU process lines shown
+
+# Verdicts that name a symptom rather than a cause. They are correct,
+# but "the GPU is idle" is what you already see; the useful summary is
+# what was limiting things in the samples that had an answer.
+SYMPTOM_VERDICTS = ("idle", "underutilized", "unavailable")
+
+
+def set_width(width):
+    global WIDTH, INNER, RULE
+
+    WIDTH = width
+    INNER = WIDTH - 4
+    RULE = "+" + "-" * (WIDTH - 2) + "+"
 
 
 def row(*cells):
@@ -628,9 +895,19 @@ def row(*cells):
     return "| " + body + " " * (INNER - visible_len(body)) + " |"
 
 
-def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
-    # Return cursor home and clear terminal
-    sys.stdout.write("\033[H\033[2J")
+def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
+         procs=(), history=None, wide=False, cpu_max=0.0, cpu_pegged=0,
+         session=None):
+    history = history or {}
+    set_width(WIDE_WIDTH if wide else COMPACT_WIDTH)
+
+    # FP32 gets a column only when there is width for it; the verdict
+    # quotes the number live when there is not.
+    fp32_visible = bool(wide and dcgm and dcgm.get("fp32") is not None)
+
+    # Wide layout: twice the history in the same visual weight.
+    spark_len = SPARK_LEN * 2 if wide else SPARK_LEN
+    spark_extra = spark_len - SPARK_LEN
 
     print(c(RULE, CYAN))
 
@@ -647,7 +924,7 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
             f"{gpu['mem_total'] / 1024:.1f}G"
         )
 
-        print(row(
+        gpu_cells = [
             cell(c("GPU", CYAN), LABEL),
             cell(c(gpu["name"], GREEN), VALUE),
             cell(c("UTIL", CYAN), 7),
@@ -656,14 +933,42 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
             cell(c(vram, vram_color), 13),
             cell(c("TEMP", CYAN), 7),
             cell(c(fmt(gpu["temp"], "C"), temp_color(gpu["temp"])), 6),
-        ))
+        ]
 
-        print(row(
+        power_cells = [
             cell(c("POWER", CYAN), LABEL),
             cell(fmt_pair(gpu["power"], gpu["power_limit"], "W"), VALUE),
             cell(c("CLOCK", CYAN), 7),
             cell(fmt(gpu["clock"], "MHz"), 13),
-        ))
+        ]
+
+        if wide:
+            print(row(*gpu_cells, *power_cells))
+        else:
+            print(row(*gpu_cells))
+            print(row(*power_cells))
+
+        # One dim line per process, only when there are any.
+        shown = list(procs)[:MAX_PROCS]
+
+        for i, (pid, mem, cmd, sm) in enumerate(shown):
+            mem_text = f"{mem / 1024:.1f}G" if mem is not None else "n/a"
+
+            if i == len(shown) - 1 and len(procs) > MAX_PROCS:
+                mem_text = f"+{len(procs) - MAX_PROCS} more  " + mem_text
+
+            sm_text = f"{sm:.0f}%".rjust(4) if sm is not None else ""
+            gap = "   " if sm_text else ""
+
+            tail = c(sm_text, GREEN) + gap + c(mem_text, MAGENTA)
+            tail_width = len(sm_text) + len(gap) + len(mem_text)
+
+            print(row(
+                cell(c("PROC" if i == 0 else "", CYAN), LABEL),
+                cell(c(str(pid), DIM), 8),
+                cell(c(cmd, DIM), INNER - LABEL - 8 - tail_width - 1),
+                " " + tail,
+            ))
 
     else:
         print(row(
@@ -676,15 +981,28 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
     # ── DCGM ─────────────────────────────────
 
     if dcgm:
+        smact_spark = sparkline(history.get("smact", []), 100, spark_len)
+
         print(row(
             cell(c("SMACT", CYAN), LABEL),
-            cell(c(f"{dcgm['smact']:.1f}%", GREEN), VALUE),
+            cell(
+                c(f"{dcgm['smact']:.1f}%", GREEN) + " " + c(smact_spark, DIM),
+                VALUE + spark_extra,
+            ),
             cell(c("SMOCC", CYAN), 7),
             cell(c(f"{dcgm['smocc']:.1f}%", GREEN), 8),
             cell(c("TENSOR", CYAN), 8),
             cell(c(f"{dcgm['tensor']:.1f}%", GREEN), 8),
             cell(c("DRAM", CYAN), 7),
             cell(c(f"{dcgm['dram']:.1f}%", MAGENTA), 8),
+            *(
+                [
+                    cell(c("FP32", CYAN), 7),
+                    cell(c(fmt(dcgm["fp32"], "%", 1), GREEN), 8),
+                ]
+                if fp32_visible
+                else []
+            ),
         ))
 
     else:
@@ -700,36 +1018,52 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
 
     print(c(RULE, CYAN))
 
-    # ── CPU + RAM ────────────────────────────
+    # ── CPU + RAM (+ I/O when wide) ──────────
 
     ram_used, ram_total = ram
+    read_bps, write_bps = io
+    cpu_spark = sparkline(history.get("cpu", []), threads * 100, spark_len)
 
-    print(row(
+    cpu_cells = [
         cell(c("CPU", CYAN), LABEL),
-        cell(c(f"{cpu:.0f}% / {threads * 100}%", YELLOW), VALUE),
-        cell(c("RAM", CYAN), 7),
+        cell(
+            c(f"{cpu:.0f}% / {threads * 100}%", YELLOW)
+            + " " + c(cpu_spark, DIM),
+            VALUE + 7 + spark_extra,
+        ),
+        cell(c("MAXCORE", CYAN), 8),
+        cell(
+            c(f"{cpu_max:.0f}%", YELLOW)
+            + (c(f" x{cpu_pegged}", YELLOW) if cpu_pegged > 1 else ""),
+            9,
+        ),
+        cell(c("RAM", CYAN), 5 if wide else 7),
         cell(
             c(
                 f"{ram_used:.1f}/{ram_total:.1f}G",
                 memory_color(ram_used, ram_total),
             ),
-            15,
+            14,
         ),
-    ))
+    ]
 
-    print(c(RULE, CYAN))
 
-    # ── DISK I/O ─────────────────────────────
+    rate = 12 if wide else VALUE
 
-    read_bps, write_bps = io
+    io_cells = [
+        cell(c("I/O", BLUE), 5 if wide else LABEL),
+        cell(c("READ", CYAN), 6 if wide else 7),
+        cell(c(format_rate(read_bps), BLUE), rate),
+        cell(c("WRITE", CYAN), 7 if wide else 8),
+        cell(c(format_rate(write_bps), BLUE), rate),
+    ]
 
-    print(row(
-        cell(c("I/O", BLUE), LABEL),
-        cell(c("READ", CYAN), 7),
-        cell(c(format_rate(read_bps), BLUE), VALUE),
-        cell(c("WRITE", CYAN), 8),
-        cell(c(format_rate(write_bps), BLUE), VALUE),
-    ))
+    if wide:
+        print(row(*cpu_cells, *io_cells))
+    else:
+        print(row(*cpu_cells))
+        print(c(RULE, CYAN))
+        print(row(*io_cells))
 
     print(c(RULE, CYAN))
 
@@ -741,20 +1075,178 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None):
         cpu=cpu,
         threads=threads,
         io=io,
+        cpu_max=cpu_max,
+        cpu_pegged=cpu_pegged,
+        fp32_shown=fp32_visible,
     )
+
+    # The live verdict is deliberately per-sample: a multi-phase job
+    # really is memory-bound in one phase and compute-bound in the next.
+    # The wide layout adds what it has mostly been, so both are visible.
+    # Counted over the whole session, not a rolling window: "fed 0% for
+    # 18m" is what tells you to go change something, where the same
+    # figure over 30s could be one quiet phase.
+    summary = []
+
+    if session is not None:
+        session["total"] += 1
+
+        if dcgm and dcgm["smact"] >= SMACT_IDLE:
+            session["fed"] += 1
+
+        session["verdicts"][verdict] = session["verdicts"].get(verdict, 0) + 1
+
+    if wide and session and session["total"] > 1:
+        total = session["total"]
+
+        parts = [
+            format_span(time.monotonic() - session["start"]),
+            f"fed {100.0 * session['fed'] / total:.0f}%",
+        ]
+
+        # Name the limit, ignoring verdicts that only restate the
+        # symptom. The share is of the whole session either way, so a
+        # rare cause never reads as if it were the common case.
+        causes = {
+            name: n
+            for name, n in session["verdicts"].items()
+            if name not in SYMPTOM_VERDICTS
+        } or session["verdicts"]
+
+        top = max(causes, key=causes.get)
+        parts.append(f"limit {top} {100.0 * causes[top] / total:.0f}%")
+
+        summary = [c("  ".join(parts), DIM)]
 
     print(row(
         cell(c("BOTTLENECK", CYAN), 12),
         cell(c(verdict, verdict_color), 20),
         cell(c(detail, DIM), 38),
+        *summary,
     ))
 
     print(c(RULE, CYAN))
 
     print(
-        c("Ctrl-C  quit", DIM)
+        c("q  quit", DIM)
         + c(f"    gpu {index}    {interval:g}s", DIM)
     )
+
+
+# ─────────────────────────────────────────────
+# SCREEN
+# ─────────────────────────────────────────────
+
+FALLBACK_ROWS = 50                         # when the terminal reports none
+
+ALT_SCREEN_ON = "\033[?1049h"
+ALT_SCREEN_OFF = "\033[?1049l"
+CURSOR_HIDE = "\033[?25l"
+CURSOR_SHOW = "\033[?25h"
+WRAP_OFF = "\033[?7l"
+WRAP_ON = "\033[?7h"
+CURSOR_HOME = "\033[H"
+CLEAR_EOL = "\033[K"
+CLEAR_BELOW = "\033[J"
+
+
+def terminal_size():
+    """Live (columns, rows); unlike shutil's, ignores a stale $COLUMNS."""
+    try:
+        size = os.get_terminal_size(sys.__stdout__.fileno())
+    except OSError:
+        return COMPACT_WIDTH, FALLBACK_ROWS
+
+    # A pty with no winsize reports 0x0; drawing into that clips
+    # every line to nothing.
+    return (size.columns or COMPACT_WIDTH, size.lines or FALLBACK_ROWS)
+
+
+def format_span(seconds):
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+
+    if seconds < 3600:
+        return f"{seconds / 60:.0f}m"
+
+    return f"{seconds / 3600:.0f}h{seconds % 3600 / 60:.0f}m"
+
+
+def show_frame(text):
+    """
+    Overwrite the previous frame in place, in a single write.
+
+    Clearing the whole screen each refresh (ESC[2J) makes many terminals
+    push the old frame into scrollback and can flicker; instead, home the
+    cursor, rewrite each line, erase leftovers to the right of each line
+    and anything below the frame.
+    """
+    cols, rows = terminal_size()
+
+    # Fit the terminal: cut lines at the right edge (autowrap is off) and
+    # drop lines past the bottom, so a small window never scrambles.
+    lines = text.rstrip("\n").split("\n")[:rows]
+    lines = [clip(line, cols) for line in lines]
+    body = (CLEAR_EOL + "\r\n").join(lines)
+
+    sys.stdout.write(CURSOR_HOME + body + CLEAR_EOL + CLEAR_BELOW)
+    sys.stdout.flush()
+
+
+def quiet_keyboard():
+    """Turn off echo and line buffering on stdin; return the old settings."""
+    if not sys.stdin.isatty():
+        return None
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+
+    return saved
+
+
+def restore_keyboard(saved):
+    if saved is not None:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved)
+
+
+def wait_for_quit(deadline):
+    """
+    Sleep until `deadline`, discarding keyboard and scroll-wheel input.
+    Returns True as soon as q or Q is pressed.
+    """
+    if not sys.stdin.isatty():
+        remaining = deadline - time.monotonic()
+
+        if remaining > 0:
+            time.sleep(remaining)
+
+        return False
+
+    fd = sys.stdin.fileno()
+
+    while True:
+        remaining = deadline - time.monotonic()
+
+        if remaining <= 0:
+            return False
+
+        ready, _, _ = select.select([fd], [], [], remaining)
+
+        if ready:
+            data = os.read(fd, 1024)
+
+            if not data:
+                # stdin closed: nothing more to read, just wait.
+                time.sleep(max(0, deadline - time.monotonic()))
+                return False
+
+            if b"q" in data or b"Q" in data:
+                return True
+
+
+def _exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
 
 
 # ─────────────────────────────────────────────
@@ -767,7 +1259,7 @@ def parse_args(argv=None):
         description=(
             "A lightweight terminal dashboard for NVIDIA compute jobs."
         ),
-        epilog="Press Ctrl-C to quit.",
+        epilog="Press q or Ctrl-C to quit.",
     )
 
     parser.add_argument(
@@ -846,15 +1338,33 @@ def main(argv=None):
 
     time.sleep(0.25)
 
-    # Hide terminal cursor
-    sys.stdout.write("\033[?25l")
+    # Like htop: draw on the terminal's alternate screen, which has no
+    # scrollback, and redraw in place. The previous terminal contents
+    # come back on exit. Hide the cursor while running.
+    sys.stdout.write(ALT_SCREEN_ON + CURSOR_HIDE + WRAP_OFF)
     sys.stdout.flush()
+
+    # Closing the terminal or `kill` should restore the screen too.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _exit_on_signal)
+
+    # Stop the terminal echoing keystrokes (and scroll-wheel arrow keys)
+    # over the dashboard. cbreak keeps Ctrl-C working.
+    saved_tty = quiet_keyboard()
+
+    history = {"cpu": [], "smact": []}
+    session = {
+        "start": time.monotonic(),
+        "fed": 0,
+        "total": 0,
+        "verdicts": {},
+    }
 
     try:
         while True:
             start = time.monotonic()
 
-            cpu, previous_cpu = cpu_usage(previous_cpu)
+            cpu, cpu_max, cpu_pegged, previous_cpu = cpu_usage(previous_cpu)
             threads = os.cpu_count() or 1
 
             now = time.monotonic()
@@ -869,33 +1379,51 @@ def main(argv=None):
 
             dcgm, dcgm_hint = dcgm_stream.latest()
 
-            draw(
-                cpu=cpu,
-                threads=threads,
-                ram=memory_stats(),
-                gpu=gpu_stats(index),
-                dcgm=dcgm,
-                io=(read_bps, write_bps),
-                index=index,
-                interval=args.interval,
-                dcgm_hint=dcgm_hint,
-            )
+            history["cpu"].append(cpu)
 
-            elapsed = time.monotonic() - start
+            if dcgm:
+                history["smact"].append(dcgm["smact"])
 
-            if elapsed < args.interval:
-                time.sleep(args.interval - elapsed)
+            for series in history.values():
+                del series[:-HISTORY_LEN]
 
-    except KeyboardInterrupt:
+            frame = io.StringIO()
+
+            with contextlib.redirect_stdout(frame):
+                draw(
+                    cpu=cpu,
+                    threads=threads,
+                    ram=memory_stats(),
+                    gpu=gpu_stats(index),
+                    dcgm=dcgm,
+                    io=(read_bps, write_bps),
+                    index=index,
+                    interval=args.interval,
+                    dcgm_hint=dcgm_hint,
+                    procs=gpu_processes(index),
+                    history=history,
+                    wide=terminal_size()[0] >= WIDE_WIDTH,
+                    cpu_max=cpu_max,
+                    cpu_pegged=cpu_pegged,
+                    session=session,
+                )
+
+            show_frame(frame.getvalue())
+
+            # Wait out the rest of the interval, swallowing any input;
+            # q quits.
+            if wait_for_quit(start + args.interval):
+                break
+
+    except (KeyboardInterrupt, SystemExit):
         pass
 
     finally:
         dcgm_stream.stop()
+        restore_keyboard(saved_tty)
 
-        # Restore cursor and terminal formatting
-        sys.stdout.write(RESET)
-        sys.stdout.write("\033[?25h")
-        sys.stdout.write("\n")
+        # Restore formatting, cursor and the original screen
+        sys.stdout.write(RESET + WRAP_ON + CURSOR_SHOW + ALT_SCREEN_OFF)
         sys.stdout.flush()
 
     return 0

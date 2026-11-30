@@ -63,7 +63,14 @@ ktop --interval 0.5   # faster refresh
 ktop --gpu 1          # monitor the second GPU
 ```
 
-Press `Ctrl-C` to quit.
+Like `htop`, `ktop` runs full-screen on the terminal's alternate screen
+and redraws in place, so refreshes don't pile up in your scrollback.
+It follows the window size: at 120+ columns it switches to a wider,
+shorter layout (POWER/CLOCK join the GPU row, I/O joins the CPU row,
+longer sparklines); below 74 columns lines are cut at the edge instead of
+wrapping. Keystrokes and the scroll wheel are ignored rather than echoed over the
+dashboard. Press `q` (or `Ctrl-C`) to quit; your previous terminal
+contents come back.
 
 Or install manually:
 
@@ -162,14 +169,37 @@ sudo systemctl enable --now nvidia-dcgm
 | POWER | GPU power draw / limit |
 | TEMP | GPU temperature |
 | CLOCK | SM clock |
-| SMACT | Fraction of time SMs are active |
+| PROC | Processes on the GPU: PID, command, SM%, VRAM (top 3; hidden when idle) |
+| SMACT | Fraction of time SMs are active; the dim `▁▃▇` trail is the last 8 samples |
 | SMOCC | Average SM occupancy |
 | TENSOR | Tensor Core activity |
 | DRAM | GPU memory-interface activity |
-| CPU | Aggregate CPU utilization; 1200% = all 12 logical CPUs busy |
+| CPU | Aggregate CPU utilization; 1200% = all 12 logical CPUs busy; dim trail = last 8 samples |
+| MAXCORE | Busiest single core, and `xN` when N cores are pegged (>=90%) |
 | RAM | Host memory used / total |
 | I/O | Aggregate block-device read/write throughput |
 | BOTTLENECK | Heuristic guess at what is limiting throughput |
+
+**The wide layout summarises the session.** The live verdict is deliberately
+per-sample — a multi-phase job really is memory-bound in one phase and
+compute-bound in the next — so beside it the wide layout adds
+`18m  fed 0%  limit serial-bound 8%`: how long ktop has been watching, how
+often the GPU had any work at all (`fed`, the number you are trying to move),
+and what was limiting it. `limit` skips `idle` and `underutilized`, because
+"the GPU was idle" is a symptom you can already see, but its share is always
+of the whole session, so a rare cause never reads as the common case.
+
+Counted over the session rather than a rolling window on purpose: `fed 0%`
+for 18 minutes is a reason to go change something, where the same figure
+over 30 seconds might be one quiet phase.
+
+**Why `MAXCORE` is separate from `CPU`.** Two cores at 75% and one pegged core
+beside a half-idle one both read `150%`, but only the second is a serial
+section — a Python loop, the GIL, a single-threaded collate. `MAXCORE` shows the
+busiest core, so those two cases are one glance apart, and `BOTTLENECK` uses
+it rather than guessing from the total. `xN` counts cores at >=90% in the
+sample window, so a process the scheduler migrates between cores can read
+lower than the number of busy threads.
 
 ## Bottleneck classification
 
@@ -183,9 +213,12 @@ derived from the numbers above it:
 | `tensor-bound` | Saturating tensor cores; also the good case |
 | `vram-bandwidth` | GPU memory *bandwidth* is the limit (not capacity) |
 | `occupancy-limited` | SMs busy but starved of warps — kernels too small |
-| `cpu-bound` | Host cannot keep the GPU fed (all cores, or one pinned core) |
+| `cpu-bound` | Host cannot keep the GPU fed — every core busy, or several pegged |
+| `serial-bound` | One core flat out beside idle ones: a serial section, not a CPU shortage |
+| `thermal-throttled` | Clocks cut by temperature — the limit is cooling, not code |
+| `power-capped` | Clocks cut by the power limit |
 | `io-bound` | Disk cannot keep the GPU fed |
-| `underutilized` | GPU is mostly idle |
+| `underutilized` | GPU has no work — names where the time went, and flags VRAM held by a process that is not using it |
 | `sync-bound` | Nothing is saturated — the dependency chain is the limit |
 
 `sync-bound` is the interesting one. A bottleneck does not have to appear
