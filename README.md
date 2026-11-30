@@ -84,9 +84,9 @@ options:
   -i SECONDS, --interval SECONDS
                         refresh interval in seconds (default: 1.0)
   -g INDEX, --gpu INDEX
-                        index of the GPU to monitor (default: 0)
-  --log PATH            write one JSON record per sample here
-                        (default: ~/.local/state/ktop/ktop-<time>-<pid>.jsonl)
+                        index of one GPU to monitor in detail, or 'all'
+                        (default: all when the host has more than one)
+  --log PATH            write one JSON record per sample here (default: ~/.local/state/ktop/ktop-<time>-<pid>.jsonl)
   --headless            sample and log without drawing; implied when stdout is
                         not a terminal, so ktop can be run from a script or an
                         agent
@@ -264,6 +264,43 @@ it rather than guessing from the total. `xN` counts cores at >=90% in the
 sample window, so a process the scheduler migrates between cores can read
 lower than the number of busy threads.
 
+## More than one GPU
+
+On a host with several cards `ktop` gives each one a row, with its own
+verdict, and shows the host rows once:
+
+```text
++------------------------------------------------------------------------+
+|       SMACT           VRAM         TEMP  LIMIT                         |
+| GPU0  95.7% ████████  38.1/80.0G   71C   gpu-compute                   |
+|       41000   python3.11 train.py                          99%   38.1G |
+| GPU1  94.8% ████████  38.2/80.0G   69C   gpu-compute                   |
+|       41001   python3.11 train.py                          98%   38.2G |
+| GPU2  0.0% ▁▁▁▁▁▁▁▁   0.0/80.0G    34C   idle                          |
+| GPU3  54.5% ▅▅▅▅▅▅▅▅  38.1/80.0G   52C   serial-bound                  |
++------------------------------------------------------------------------+
+| CPU    144% / 1200% ▂▂▂▂▂▂▂▂   MAXCORE 100%     RAM  9.4/83.5G         |
+| I/O    READ   0 B/s           WRITE   1.6 MB/s                         |
++------------------------------------------------------------------------+
+| SESSION  9s  smact 61%  busy 3/4  limit gpu-compute 50% / host 25%     |
++------------------------------------------------------------------------+
+```
+
+`busy 3/4` is the number to watch: the common multi-GPU failure is not a
+slow card but an idle one, and an average across cards hides it. The wide
+layout adds SMOCC, TENSOR, DRAM, FP32 and power per card.
+
+A card with no process on it reads `idle` rather than inheriting the
+host's verdict -- otherwise every spare GPU on a busy box reports
+`serial-bound` and looks broken.
+
+This is the default when the host has more than one GPU. `--gpu 2` gives
+the single-card detail panel for one of them, and `--gpu all` forces the
+multi view on a single-GPU host.
+
+Logs carry one record per card per sample, keyed by `gpu`, so a four-card
+run produces four records a second.
+
 ## Logs
 
 `ktop` writes one JSON record per sample, on by default:
@@ -435,8 +472,9 @@ dependencies beyond the standard library.
 
 Known limits, in the order they are likely to matter to you:
 
-- **One GPU at a time.** Use `--gpu` to pick which. There is no combined
-  view of a multi-GPU node, so imbalance across cards is invisible.
+- **Multi-GPU is new and unproven on real hardware.** It is covered by
+  unit tests and was developed against a simulated four-card host, but
+  has not yet run on a real multi-GPU machine.
 - **Tested on one configuration**: a single A100, driver 535, DCGM 3.3.9,
   12 cores. The fallbacks for missing DCGM fields, older drivers and
   unusual terminals exist and are unit-tested, but have not been run

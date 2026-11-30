@@ -2,7 +2,7 @@
 
 import argparse
 import contextlib
-import io
+import io as io_module
 import json
 import os
 import re
@@ -16,7 +16,7 @@ import threading
 import time
 import tty
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 DEFAULT_INTERVAL = 1.0
 DEFAULT_GPU = 0
@@ -123,7 +123,7 @@ def number(text):
 
 
 GPU_FIELDS = (
-    "name,utilization.gpu,memory.used,memory.total,"
+    "index,uuid,name,utilization.gpu,memory.used,memory.total,"
     "power.draw,power.limit,temperature.gpu,clocks.sm"
 )
 
@@ -142,13 +142,22 @@ _throttle_supported = True
 
 
 def gpu_stats(index):
+    """One GPU's stats, or None. Convenience wrapper over gpu_stats_all."""
+    return gpu_stats_all().get(index)
+
+
+def gpu_stats_all():
+    """
+    {index: stats} for every GPU, from a single nvidia-smi call.
+
+    One call rather than one per GPU: on a 4-GPU host that is the
+    difference between ~30 ms and ~130 ms of every refresh.
+    """
     global _throttle_supported
 
     def query(fields):
         return run([
             "nvidia-smi",
-            "-i",
-            str(index),
             "--query-gpu=" + fields,
             "--format=csv,noheader,nounits",
         ])
@@ -166,14 +175,28 @@ def gpu_stats(index):
         out = query(GPU_FIELDS)
 
     if not out:
+        return {}
+
+    gpus = {}
+
+    for line in out.splitlines():
+        parsed = parse_gpu_row(line)
+
+        if parsed:
+            gpus[parsed[0]] = parsed[1]
+
+    return gpus
+
+
+def parse_gpu_row(line):
+    """(index, stats) for one --query-gpu row, or None."""
+    parts = [x.strip() for x in line.split(",")]
+
+    if len(parts) < 10 or not parts[0].isdigit():
         return None
 
-    parts = [x.strip() for x in out.splitlines()[0].split(",")]
-
-    if len(parts) < 8:
-        return None
-
-    name, util, memu, memt, power, power_limit, temp, clock = parts[:8]
+    index = int(parts[0])
+    uuid, name, util, memu, memt, power, power_limit, temp, clock = parts[1:10]
 
     name = name.replace("NVIDIA ", "")
     name = name.replace("GeForce ", "")
@@ -188,9 +211,10 @@ def gpu_stats(index):
     if not name or mem_used is None or mem_total is None:
         return None
 
-    return {
+    return index, {
+        "uuid": uuid,
         "name": name,
-        "throttle": parse_throttle(parts[8:]),
+        "throttle": parse_throttle(parts[10:]),
         "util": number(util),
         "mem_used": mem_used,
         "mem_total": mem_total,
@@ -201,32 +225,53 @@ def gpu_stats(index):
     }
 
 
-def gpu_processes(index):
-    """GPU processes, largest VRAM first: [(pid, MiB, cmd, sm_percent)]."""
+def gpu_processes(index, gpus=None):
+    """One GPU's processes, largest VRAM first."""
+    return gpu_processes_all(gpus).get(index, [])
+
+
+def gpu_processes_all(gpus=None):
+    """
+    {index: [(pid, MiB, cmd, sm_percent)]}, largest VRAM first.
+
+    Processes are reported against a GPU UUID, so they are mapped back
+    through the uuid of each GPU rather than assumed to be on GPU 0.
+    """
     out = run([
         "nvidia-smi",
-        "-i",
-        str(index),
-        "--query-compute-apps=pid,used_memory",
+        "--query-compute-apps=gpu_uuid,pid,used_memory",
         "--format=csv,noheader,nounits",
     ])
 
-    procs = []
+    if gpus is None:
+        gpus = gpu_stats_all()
+
+    by_uuid = {g["uuid"]: index for index, g in gpus.items() if g.get("uuid")}
 
     # VRAM alone cannot tell a process doing work from one merely
     # holding memory -- the distinction that matters on a shared box.
-    util = gpu_proc_util(index)
+    util = gpu_proc_util()
+
+    procs = {index: [] for index in gpus}
 
     for line in out.splitlines():
         parts = [x.strip() for x in line.split(",")]
 
-        if len(parts) != 2 or not parts[0].isdigit():
+        if len(parts) != 3 or not parts[1].isdigit():
             continue
 
-        pid = int(parts[0])
-        procs.append((pid, number(parts[1]), command_of(pid), util.get(pid)))
+        index = by_uuid.get(parts[0])
 
-    procs.sort(key=lambda p: p[1] or 0, reverse=True)
+        if index is None:
+            continue
+
+        pid = int(parts[1])
+        procs[index].append(
+            (pid, number(parts[2]), command_of(pid), util.get(pid))
+        )
+
+    for entries in procs.values():
+        entries.sort(key=lambda p: p[1] or 0, reverse=True)
 
     return procs
 
@@ -298,16 +343,9 @@ def parse_throttle(values):
     }
 
 
-def gpu_proc_util(index):
+def gpu_proc_util():
     """{pid: SM percent} from nvidia-smi pmon; empty when unsupported."""
-    out = run([
-        "nvidia-smi",
-        "pmon",
-        "-i",
-        str(index),
-        "-c",
-        "1",
-    ], timeout=3)
+    out = run(["nvidia-smi", "pmon", "-c", "1"], timeout=3)
 
     util = {}
 
@@ -346,15 +384,22 @@ DCGM_PROBE_TIMEOUT = 3                # seconds for any one-shot dcgmi call
 DCGM_RETRY_DELAY = 5                  # seconds between reconnect attempts
 
 
-def parse_dmon_line(line, index):
+def parse_dmon_line(line, index=None):
+    """
+    (gpu_index, sample) for one dmon row, or None.
+
+    With `index` given, returns just that GPU's sample, or None.
+    """
     fields = line.split()
 
     if (
         len(fields) >= 6
         and fields[0] == "GPU"
-        and fields[1] == str(index)
+        and fields[1].isdigit()
+        and (index is None or fields[1] == str(index))
     ):
         try:
+            gpu = int(fields[1])
             sample = {
                 "smact": float(fields[2]) * 100,
                 "smocc": float(fields[3]) * 100,
@@ -372,7 +417,7 @@ def parse_dmon_line(line, index):
         except (IndexError, ValueError):
             pass
 
-        return sample
+        return sample if index is not None else (gpu, sample)
 
     return None
 
@@ -393,13 +438,16 @@ class DcgmStream:
     """
 
     def __init__(self, index, interval):
+        # `index` is the GPU the single-GPU view watches; the stream
+        # itself follows every GPU, because one dcgmi process for the
+        # host is far cheaper than one per card.
         self.index = index
         self.delay_ms = max(100, int(interval * 1000))
         # A sample older than this counts as stalled.
         self.stale_after = max(5.0, 3 * interval)
 
         self.lock = threading.Lock()
-        self.sample = None
+        self.samples = {}
         self.sample_time = 0.0
         self.hint = "connecting…"
         self.proc = None
@@ -414,15 +462,19 @@ class DcgmStream:
 
         self.thread.start()
 
-    def latest(self):
+    def latest(self, index=None):
+        """(sample, hint) for one GPU; defaults to the watched one."""
+        if index is None:
+            index = self.index
+
         with self.lock:
-            if self.sample is None:
+            if index not in self.samples:
                 return None, self.hint
 
             if time.monotonic() - self.sample_time > self.stale_after:
                 return None, "no sample from DCGM — host engine stalled?"
 
-            return self.sample, None
+            return self.samples[index], None
 
     def stop(self):
         # Kill whatever dcgmi child is in flight (probe or stream) so
@@ -462,7 +514,7 @@ class DcgmStream:
 
     def _set_hint(self, hint):
         with self.lock:
-            self.sample = None
+            self.samples = {}
             self.hint = hint
 
     def _try_start_hostengine(self):
@@ -498,7 +550,6 @@ class DcgmStream:
             self.proc = subprocess.Popen(
                 [
                     "dcgmi", "dmon",
-                    "-i", str(self.index),
                     "-e", DCGM_FIELDS,
                     "-d", str(self.delay_ms),
                 ],
@@ -514,11 +565,13 @@ class DcgmStream:
             if self.stopping:
                 break
 
-            sample = parse_dmon_line(line, self.index)
+            parsed = parse_dmon_line(line)
 
-            if sample is not None:
+            if parsed is not None:
+                gpu, sample = parsed
+
                 with self.lock:
-                    self.sample = sample
+                    self.samples[gpu] = sample
                     self.sample_time = time.monotonic()
                     self.hint = None
 
@@ -728,7 +781,7 @@ VRAM_SQUAT = 0.5          # memory held while the GPU does nothing
 
 
 def classify(gpu, dcgm, cpu, threads, io, cpu_max=0.0, cpu_pegged=0,
-             fp32_shown=False):
+             fp32_shown=False, attached=True):
     """
     Best-effort guess at what is limiting throughput.
 
@@ -769,6 +822,12 @@ def classify(gpu, dcgm, cpu, threads, io, cpu_max=0.0, cpu_pegged=0,
     # Nothing running at all.
     if smact < SMACT_IDLE and cpu_percent < 10.0 and io_bps < IO_BOUND:
         return "idle", "no active workload", DIM
+
+    # A card nobody is using is idle, whatever the host is doing. Without
+    # this, every spare GPU on a busy box inherits the host's verdict and
+    # reads as though something were wrong with it.
+    if not attached and smact < SMACT_IDLE:
+        return "idle", "no process on this GPU", DIM
 
     # Held-down clocks cap everything measured below, so this outranks
     # the pipe verdicts. TEMP, POWER and CLOCK are already on screen,
@@ -903,6 +962,7 @@ RULE = "+" + "-" * (WIDTH - 2) + "+"
 LABEL = 7
 VALUE = 16
 MAX_PROCS = 3                              # GPU process lines shown
+MAX_PROCS_MULTI = 1                        # per card, when showing many
 
 # Verdicts that name a symptom rather than a cause. They are correct,
 # but "the GPU is idle" is what you already see; the useful summary is
@@ -1215,6 +1275,218 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
     return verdict, detail
 
 
+def draw_multi(cpu, threads, ram, gpus, dcgms, io, interval, procs=None,
+               history=None, wide=False, cpu_max=0.0, cpu_pegged=0,
+               session=None, log_hint=None, bucket=1, dcgm_hint=None):
+    """
+    One row per GPU, plus the host rows once.
+
+    On a multi-GPU host the first question is not "how is the GPU doing"
+    but "are they all working, and which one is behind" -- so every card
+    gets a line with its own verdict, and the detail that would not fit
+    four times over moves to the wide layout.
+    """
+    history = history or {}
+    procs = procs or {}
+    set_width(WIDE_WIDTH if wide else COMPACT_WIDTH)
+
+    spark_len = (12 if wide else 8)
+    indices = sorted(gpus)
+    verdicts = {}
+
+    print(c(RULE, CYAN))
+
+    # Column header: four rows of bare percentages would be unreadable.
+    header = [
+        cell("", 6),
+        cell(c("SMACT", CYAN), 8 + spark_len),
+    ]
+
+    if wide:
+        header += [
+            cell(c("SMOCC", CYAN), 7),
+            cell(c("TENSOR", CYAN), 8),
+            cell(c("DRAM", CYAN), 7),
+            cell(c("FP32", CYAN), 7),
+        ]
+
+    header += [
+        cell(c("VRAM", CYAN), 13),
+        cell(c("TEMP", CYAN), 6),
+    ]
+
+    if wide:
+        header.append(cell(c("POWER", CYAN), 10))
+
+    header.append(cell(c("LIMIT", CYAN), 18))
+    print(row(*header))
+
+    for index in indices:
+        gpu = gpus[index]
+        dcgm = dcgms.get(index)
+
+        verdict, detail, verdict_color = classify(
+            gpu=gpu, dcgm=dcgm, cpu=cpu, threads=threads, io=io,
+            cpu_max=cpu_max, cpu_pegged=cpu_pegged, fp32_shown=wide,
+            attached=bool(procs.get(index)),
+        )
+        verdicts[index] = verdict
+
+        smact = dcgm["smact"] if dcgm else None
+        spark = sparkline(
+            history.get(f"smact{index}", []), 100, spark_len, bucket
+        )
+
+        cells = [
+            cell(c(f"GPU{index}", CYAN), 6),
+            cell(
+                c(fmt(smact, "%", 1), GREEN) + " " + c(spark, DIM),
+                8 + spark_len,
+            ),
+        ]
+
+        if wide:
+            cells += [
+                cell(c(fmt(dcgm["smocc"] if dcgm else None, "%"), GREEN), 7),
+                cell(c(fmt(dcgm["tensor"] if dcgm else None, "%"), GREEN), 8),
+                cell(c(fmt(dcgm["dram"] if dcgm else None, "%"), MAGENTA), 7),
+                cell(c(fmt(dcgm.get("fp32") if dcgm else None, "%"), GREEN), 7),
+            ]
+
+        vram = (
+            f"{gpu['mem_used'] / 1024:.1f}/{gpu['mem_total'] / 1024:.1f}G"
+        )
+
+        cells += [
+            cell(c(vram, memory_color(gpu["mem_used"], gpu["mem_total"])), 13),
+            cell(c(fmt(gpu["temp"], "C"), temp_color(gpu["temp"])), 6),
+        ]
+
+        if wide:
+            cells.append(cell(fmt(gpu["power"], "W"), 10))
+
+        cells.append(cell(c(verdict, verdict_color), 18))
+        print(row(*cells))
+
+        # Processes stay dim and indented under their own card.
+        for pid, mem, cmd, sm in list(procs.get(index, []))[:MAX_PROCS_MULTI]:
+            tail = (f"{sm:.0f}%".rjust(4) + "   ") if sm is not None else ""
+            tail_text = tail + (
+                f"{mem / 1024:.1f}G" if mem is not None else "n/a"
+            )
+
+            print(row(
+                cell("", 6),
+                cell(c(str(pid), DIM), 8),
+                cell(c(cmd, DIM), INNER - 6 - 8 - len(tail_text) - 1),
+                " " + c(tail, GREEN) + c(tail_text[len(tail):], MAGENTA),
+            ))
+
+    if not indices:
+        print(row(cell(c("GPU", CYAN), LABEL), c("unavailable", DIM)))
+
+    if dcgm_hint:
+        print(row(cell(c("DCGM", CYAN), LABEL), c(dcgm_hint, DIM)))
+
+    print(c(RULE, CYAN))
+
+    # ── HOST (shared by every card) ──────────
+
+    ram_used, ram_total = ram
+    read_bps, write_bps = io
+
+    print(row(
+        cell(c("CPU", CYAN), LABEL),
+        cell(
+            c(f"{cpu:.0f}% / {threads * 100}%", YELLOW)
+            + " " + c(sparkline(history.get("cpu", []), threads * 100,
+                                spark_len, bucket), DIM),
+            16 + spark_len,
+        ),
+        cell(c("MAXCORE", CYAN), 8),
+        cell(
+            c(f"{cpu_max:.0f}%", YELLOW)
+            + (c(f" x{cpu_pegged}", YELLOW) if cpu_pegged > 1 else ""),
+            9,
+        ),
+        cell(c("RAM", CYAN), 5),
+        cell(
+            c(f"{ram_used:.1f}/{ram_total:.1f}G",
+              memory_color(ram_used, ram_total)),
+            14,
+        ),
+        *([
+            cell(c("I/O", BLUE), 5),
+            cell(c("READ", CYAN), 6),
+            cell(c(format_rate(read_bps), BLUE), 12),
+            cell(c("WRITE", CYAN), 7),
+            cell(c(format_rate(write_bps), BLUE), 12),
+        ] if wide else []),
+    ))
+
+    if not wide:
+        print(row(
+            cell(c("I/O", BLUE), LABEL),
+            cell(c("READ", CYAN), 7),
+            cell(c(format_rate(read_bps), BLUE), VALUE),
+            cell(c("WRITE", CYAN), 8),
+            cell(c(format_rate(write_bps), BLUE), VALUE),
+        ))
+
+    print(c(RULE, CYAN))
+
+    # ── SESSION ──────────────────────────────
+
+    busy = sum(
+        1 for i in indices
+        if dcgms.get(i) and dcgms[i]["smact"] >= SMACT_IDLE
+    )
+
+    # Shared with the headless path, so the two cannot disagree.
+    update_session_multi(session, dcgms, verdicts, procs)
+
+    diagnosis = session_summary(session)
+    parts = []
+
+    if diagnosis:
+        parts = [
+            format_span(time.monotonic() - session["start"]),
+            f"smact {diagnosis['smact_mean']:.0f}%",
+            # The multi-GPU signal: idle cards beside busy ones.
+            f"busy {busy}/{len(indices)}",
+        ]
+
+        if diagnosis["limit"]:
+            clause = f"limit {diagnosis['limit']} {diagnosis['limit_pct']:.0f}%"
+
+            if diagnosis["runner"] and wide:
+                clause += (
+                    f" / {diagnosis['runner']} {diagnosis['runner_pct']:.0f}%"
+                )
+
+            parts.append(clause)
+
+    print(row(
+        cell(c("SESSION", CYAN), 9),
+        c("  ".join(parts), DIM) if parts else c("collecting…", DIM),
+    ))
+
+    print(c(RULE, CYAN))
+
+    footer = (
+        c("q  quit", DIM)
+        + c(f"    h  history {format_span(spark_len * bucket * interval)}", DIM)
+        + c(f"    {len(indices)} gpus    {interval:g}s", DIM)
+    )
+
+    if log_hint:
+        footer += c(f"    log off: {log_hint}", DIM)
+
+    print(footer)
+
+    return verdicts
+
+
 # ─────────────────────────────────────────────
 # SCREEN
 # ─────────────────────────────────────────────
@@ -1242,6 +1514,29 @@ def terminal_size():
     # A pty with no winsize reports 0x0; drawing into that clips
     # every line to nothing.
     return (size.columns or COMPACT_WIDTH, size.lines or FALLBACK_ROWS)
+
+
+def update_session_multi(session, dcgms, verdicts, procs):
+    """Session totals across every card, for headless multi-GPU runs."""
+    if session is None:
+        return
+
+    session["total"] += 1
+    session["pids"].update(
+        p[0] for entries in procs.values() for p in entries
+    )
+
+    live = [s["smact"] for s in dcgms.values() if s]
+
+    if live:
+        session["fed"] += sum(live) / len(live)
+
+    # One verdict per card per tick, so shares are of card-samples, not
+    # of ticks -- otherwise four GPUs agreeing reads as 400%.
+    session["verdict_total"] = session.get("verdict_total", 0) + len(verdicts)
+
+    for verdict in verdicts.values():
+        session["verdicts"][verdict] = session["verdicts"].get(verdict, 0) + 1
 
 
 def update_session(session, dcgm, verdict, procs):
@@ -1276,6 +1571,9 @@ def session_summary(session):
         return None
 
     total = session["total"]
+
+    # Multi-GPU sessions record one verdict per card per tick.
+    verdict_total = session.get("verdict_total") or total
 
     causes = {}
     members = {}
@@ -1312,7 +1610,7 @@ def session_summary(session):
     best = max(inner, key=inner.get)
 
     diagnosis["limit"] = best if inner[best] >= GROUP_DOMINANT * causes[top] else top
-    diagnosis["limit_pct"] = round(100.0 * n / total, 1)
+    diagnosis["limit_pct"] = round(100.0 * n / verdict_total, 1)
 
     # A job that alternates has no single answer and the split is the
     # sentence worth reading. The runner-up is named by resource: the
@@ -1320,7 +1618,7 @@ def session_summary(session):
     # the problem.
     if len(ranked) > 1:
         second, m = ranked[1]
-        share = 100.0 * m / total
+        share = 100.0 * m / verdict_total
 
         if share >= RATIO_MIN:
             diagnosis["runner"] = second
@@ -1432,9 +1730,10 @@ LOG_KEEP_DAYS = 7
 LOG_MAX_BYTES = 256 * 1024**2             # runaway guard, ~2 weeks at 1 Hz
 # Written once in the start record instead of on every sample: a third
 # of each line was otherwise the same constants, 86,400 times a day.
-LOG_STATIC = (
-    "gpu", "threads", "vram_total_mib", "power_limit_w", "ram_total_g",
-)
+# Host-level only. GPU index, VRAM total and power limit look constant
+# on a one-card box but are per-card, and a multi-GPU log interleaves
+# records from every card.
+LOG_STATIC = ("threads", "ram_total_g")
 
 LOG_PREFIX = "ktop-"
 LOG_SUFFIX = ".jsonl"
@@ -1677,10 +1976,10 @@ def parse_args(argv=None):
     parser.add_argument(
         "-g",
         "--gpu",
-        type=int,
-        default=DEFAULT_GPU,
+        default=None,
         metavar="INDEX",
-        help=f"index of the GPU to monitor (default: {DEFAULT_GPU})",
+        help="index of one GPU to monitor in detail, or 'all' "
+             "(default: all when the host has more than one)",
     )
 
     parser.add_argument(
@@ -1708,8 +2007,14 @@ def parse_args(argv=None):
     if args.interval <= 0:
         parser.error("--interval must be greater than 0")
 
-    if args.gpu < 0:
-        parser.error("--gpu must be 0 or greater")
+    if args.gpu is not None and args.gpu != "all":
+        try:
+            args.gpu = int(args.gpu)
+        except ValueError:
+            parser.error("--gpu must be an index or 'all'")
+
+        if args.gpu < 0:
+            parser.error("--gpu must be 0 or greater")
 
     return args
 
@@ -1743,15 +2048,32 @@ def main(argv=None):
         )
         return 1
 
-    index = args.gpu
+    present = sorted(gpu_stats_all())
 
-    if gpu_stats(index) is None:
+    if not present:
         print(
-            f"ktop: GPU {index} not available\n"
-            "      check available GPUs with: nvidia-smi -L",
+            "ktop: no GPU reported by nvidia-smi\n"
+            "      check with: nvidia-smi -L",
             file=sys.stderr,
         )
         return 1
+
+    # One card: the detailed panel. Several: a row each, unless a
+    # specific index was asked for.
+    if args.gpu == "all":
+        multi, index = True, present[0]
+    elif args.gpu is None:
+        multi, index = len(present) > 1, present[0]
+    else:
+        multi, index = False, args.gpu
+
+        if index not in present:
+            print(
+                f"ktop: GPU {index} not available\n"
+                f"      present: {', '.join(str(i) for i in present)}",
+                file=sys.stderr,
+            )
+            return 1
 
     log = None
 
@@ -1764,7 +2086,8 @@ def main(argv=None):
             stamp = time.strftime("%Y%m%d-%H%M%S")
             path = os.path.join(
                 directory,
-                f"{LOG_PREFIX}{stamp}-gpu{index}-{os.getpid()}{LOG_SUFFIX}",
+                f"{LOG_PREFIX}{stamp}-gpu{'all' if multi else index}"
+                f"-{os.getpid()}{LOG_SUFFIX}",
             )
 
         log = SampleLog(path, index).start()
@@ -1789,7 +2112,10 @@ def main(argv=None):
 
     if headless:
         where = log.path if log and not log.failed else "(no log)"
-        print(f"ktop {VERSION}: sampling gpu {index} -> {where}",
+        watching = (
+            f"{len(present)} gpus" if multi else f"gpu {index}"
+        )
+        print(f"ktop {VERSION}: sampling {watching} -> {where}",
               file=sys.stderr, flush=True)
     else:
         # Like htop: draw on the terminal's alternate screen, which has
@@ -1839,11 +2165,56 @@ def main(argv=None):
             for series in history.values():
                 del series[:-HISTORY_LEN]
 
-            procs = gpu_processes(index)
-            gpu = gpu_stats(index)
+            gpus = gpu_stats_all()
+            procs_all = gpu_processes_all(gpus)
+            procs = procs_all.get(index, [])
+            gpu = gpus.get(index)
             ram = memory_stats()
 
-            if headless:
+            if multi:
+                dcgms = {i: dcgm_stream.latest(i)[0] for i in sorted(gpus)}
+                history.setdefault("cpu", []).append(cpu)
+
+                for i, sample in dcgms.items():
+                    if sample:
+                        history.setdefault(f"smact{i}", []).append(
+                            sample["smact"]
+                        )
+
+            if multi:
+                dcgm_hint = dcgm_stream.latest(index)[1]
+
+                if headless:
+                    verdicts = {}
+
+                    for i in sorted(gpus):
+                        verdicts[i] = classify(
+                            gpu=gpus[i], dcgm=dcgms.get(i), cpu=cpu,
+                            threads=threads, io=(read_bps, write_bps),
+                            cpu_max=cpu_max, cpu_pegged=cpu_pegged,
+                            attached=bool(procs_all.get(i)),
+                        )[0]
+
+                    update_session_multi(session, dcgms, verdicts, procs_all)
+                else:
+                    frame = io_module.StringIO()
+
+                    with contextlib.redirect_stdout(frame):
+                        verdicts = draw_multi(
+                            cpu=cpu, threads=threads, ram=ram, gpus=gpus,
+                            dcgms=dcgms, io=(read_bps, write_bps),
+                            interval=args.interval, procs=procs_all,
+                            history=history,
+                            wide=terminal_size()[0] >= WIDE_WIDTH,
+                            cpu_max=cpu_max, cpu_pegged=cpu_pegged,
+                            session=session,
+                            log_hint=log.failed if log else None,
+                            bucket=bucket, dcgm_hint=dcgm_hint,
+                        )
+
+                    show_frame(frame.getvalue())
+
+            elif headless:
                 verdict, detail, _ = classify(
                     gpu=gpu,
                     dcgm=dcgm,
@@ -1855,11 +2226,11 @@ def main(argv=None):
                 )
                 update_session(session, dcgm, verdict, procs)
             else:
-                frame = io.StringIO()
+                frame = io_module.StringIO()
 
                 with contextlib.redirect_stdout(frame):
                     verdict, detail = draw(
-                    cpu=cpu,
+                        cpu=cpu,
                         threads=threads,
                         ram=ram,
                         gpu=gpu,
@@ -1880,7 +2251,19 @@ def main(argv=None):
 
                 show_frame(frame.getvalue())
 
-            if log:
+            if log and multi:
+                now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+                for i in sorted(gpus):
+                    log.note_processes(procs_all.get(i, []), now)
+                    log.write_sample(sample_record(
+                        when=now, index=i, gpu=gpus[i], dcgm=dcgms.get(i),
+                        cpu=cpu, cpu_max=cpu_max, cpu_pegged=cpu_pegged,
+                        threads=threads, ram=ram,
+                        io=(read_bps, write_bps), procs=procs_all.get(i, []),
+                        verdict=verdicts[i], detail="", session=session,
+                    ))
+            elif log:
                 now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
                 log.note_processes(procs, now)
                 log.write_sample(sample_record(

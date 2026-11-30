@@ -160,6 +160,107 @@ class TestLayout(unittest.TestCase):
         self.assertNotIn("%", proc)
 
 
+class TestMultiGpu(unittest.TestCase):
+    """Four cards: the layout, the verdicts, and the session shares."""
+
+    def gpus(self):
+        return {
+            i: dict(GPU, uuid=f"GPU-{i}", mem_used=used, mem_total=81920.0,
+                    temp=temp)
+            for i, used, temp in (
+                (0, 39000.0, 71.0), (1, 39100.0, 69.0),
+                (2, 0.0, 34.0), (3, 39050.0, 52.0),
+            )
+        }
+
+    def dcgms(self):
+        return {
+            0: dict(DCGM, smact=95.7), 1: dict(DCGM, smact=94.8),
+            2: dict(DCGM, smact=0.0, smocc=0.0, tensor=0.0, dram=0.0,
+                    fp32=0.0),
+            3: dict(DCGM, smact=54.5),
+        }
+
+    def render_multi(self, wide, session=None, procs=None):
+        frame = io.StringIO()
+
+        with contextlib.redirect_stdout(frame):
+            verdicts = k.draw_multi(
+                cpu=150.0, threads=12, ram=(10.1, 83.5), gpus=self.gpus(),
+                dcgms=self.dcgms(), io=(0, 0), interval=1.0,
+                procs=procs if procs is not None else {
+                    0: [(1, 39000.0, "train.py", 99.0)],
+                    1: [(2, 39100.0, "train.py", 98.0)],
+                    2: [],
+                    3: [(4, 39050.0, "train.py", 54.0)],
+                },
+                history={}, wide=wide, cpu_max=100.0, cpu_pegged=1,
+                session=session,
+            )
+
+        lines = plain(frame.getvalue()).splitlines()
+
+        return lines, verdicts
+
+    def test_every_row_is_exactly_the_layout_width(self):
+        for wide in (False, True):
+            lines, _ = self.render_multi(wide)
+            expected = k.WIDE_WIDTH if wide else k.COMPACT_WIDTH
+            widths = {len(l) for l in lines if l.startswith(("|", "+"))}
+            self.assertEqual(widths, {expected})
+
+    def test_one_row_per_card(self):
+        lines, _ = self.render_multi(wide=False)
+
+        for i in range(4):
+            self.assertTrue(any(l.startswith(f"| GPU{i} ") for l in lines))
+
+    def test_unused_card_is_idle_not_the_hosts_verdict(self):
+        """GPU2 has no process; a pegged host core is not its problem."""
+        _, verdicts = self.render_multi(wide=False)
+        self.assertEqual(verdicts[2], "idle")
+        self.assertEqual(verdicts[0], "gpu-compute")
+
+    def test_busy_count_shows_imbalance(self):
+        session = {"start": k.time.monotonic(), "fed": 0.0, "total": 0,
+                   "verdicts": {}, "pids": set()}
+        self.render_multi(wide=False, session=session)
+        lines, _ = self.render_multi(wide=False, session=session)
+        row = next(l for l in lines if "SESSION" in l)
+        self.assertIn("busy 3/4", row)
+
+    def test_shares_are_of_card_samples_not_ticks(self):
+        """Four cards agreeing must not read as 400%."""
+        session = {"start": k.time.monotonic(), "fed": 0.0, "total": 0,
+                   "verdicts": {}, "pids": set()}
+
+        for _ in range(3):
+            self.render_multi(wide=False, session=session)
+
+        diagnosis = k.session_summary(session)
+        self.assertLessEqual(diagnosis["limit_pct"], 100.0)
+        self.assertEqual(diagnosis["limit"], "gpu-compute")
+        self.assertEqual(diagnosis["limit_pct"], 50.0)   # 2 of 4 cards
+
+    def test_dmon_rows_are_keyed_by_gpu(self):
+        rows = [
+            "GPU 0     0.957        0.671        0.046        0.468  0.076",
+            "GPU 3     0.545        0.169        0.001        0.084  0.078",
+        ]
+        parsed = dict(k.parse_dmon_line(r) for r in rows)
+        self.assertEqual(sorted(parsed), [0, 3])
+        self.assertAlmostEqual(parsed[3]["smact"], 54.5, places=1)
+
+    def test_gpu_row_parsing(self):
+        row = ("0, GPU-abc, NVIDIA A100-SXM4-80GB, 99, 39000, 81920, "
+               "382.00, 400.00, 71, 1410")
+        index, stats = k.parse_gpu_row(row)
+        self.assertEqual(index, 0)
+        self.assertEqual(stats["uuid"], "GPU-abc")
+        self.assertEqual(stats["name"], "A100")      # trimmed for display
+        self.assertEqual(stats["mem_total"], 81920.0)
+
+
 class TestClassify(unittest.TestCase):
     """The verdict table: inputs chosen so each branch is reachable."""
 
@@ -416,12 +517,14 @@ class TestSampleLog(unittest.TestCase):
 
         self.assertEqual(lines[0]["event"], "start")
         self.assertEqual(lines[0]["threads"], 12)
-        self.assertEqual(lines[0]["vram_total_mib"], 40960.0)
 
         for sample in lines[1:]:
             self.assertNotIn("threads", sample)
-            self.assertNotIn("vram_total_mib", sample)
             self.assertIn("smact", sample)
+            # Per-card, so it must survive on every line: a multi-GPU
+            # log interleaves records from every GPU.
+            self.assertIn("gpu", sample)
+            self.assertIn("vram_total_mib", sample)
 
     def test_process_events_only_on_change(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -626,6 +729,14 @@ class TestCli(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     k.parse_args(bad)
 
+    def test_gpu_accepts_an_index_or_all(self):
+        self.assertEqual(k.parse_args(["--gpu", "2"]).gpu, 2)
+        self.assertEqual(k.parse_args(["--gpu", "all"]).gpu, "all")
+
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                k.parse_args(["--gpu", "left"])
+
     def test_headless_flag_exists(self):
         """An agent with no terminal must be able to ask for sampling."""
         self.assertTrue(k.parse_args(["--headless"]).headless)
@@ -634,7 +745,7 @@ class TestCli(unittest.TestCase):
     def test_defaults(self):
         args = k.parse_args([])
         self.assertEqual(args.interval, k.DEFAULT_INTERVAL)
-        self.assertEqual(args.gpu, k.DEFAULT_GPU)
+        self.assertIsNone(args.gpu)          # auto: all cards, or the only one
         self.assertFalse(args.no_log)
         self.assertFalse(args.headless)
 
