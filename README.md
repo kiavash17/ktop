@@ -70,6 +70,10 @@ sudo rm /usr/local/bin/ktop
 takes to run it. The repository also carries `test_ktop.py` and
 `calibrate.py`; clone it if you want those.
 
+The installer tracks `main`, so an update brings whatever has landed since.
+[CHANGELOG.md](CHANGELOG.md) lists what changed per release, with behaviour
+changes called out separately.
+
 ## Usage
 
 ```text
