@@ -541,6 +541,63 @@ class TestSampleLog(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertEqual(lines[1]["procs"][0]["pid"], 2)
 
+    def test_only_one_sampler_may_hold_a_log(self):
+        """
+        Two ktops appending to one file interleave records from
+        different instants, and a reader cannot tell them apart.
+
+        Uses a real second process: POSIX record locks are held per
+        process, so two SampleLogs inside this one would not conflict
+        and the test would pass while proving nothing.
+        """
+        import subprocess
+        import sys
+
+        holder_code = (
+            "import fcntl,sys,time\n"
+            "f=open(sys.argv[1],'a')\n"
+            "fcntl.lockf(f, fcntl.LOCK_EX|fcntl.LOCK_NB)\n"
+            "sys.stdout.write('held'); sys.stdout.flush()\n"
+            "time.sleep(30)\n"
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "session.jsonl")
+            holder = subprocess.Popen(
+                [sys.executable, "-c", holder_code, path],
+                stdout=subprocess.PIPE, text=True,
+            )
+
+            try:
+                self.assertEqual(holder.stdout.read(4), "held")
+
+                blocked = k.SampleLog(path, 0).start()
+                self.assertIsNotNone(blocked.failed)
+                self.assertIn("in use", blocked.failed)
+                blocked.write_sample(self.record())      # must not raise
+            finally:
+                holder.terminate()
+                holder.wait(timeout=5)
+                holder.stdout.close()
+
+            # Released with the holder: the next sampler may take it.
+            freed = k.SampleLog(path, 0).start()
+            self.assertIsNone(freed.failed)
+            freed.close()
+
+    def test_start_record_names_the_writing_process(self):
+        """So an already-interleaved log can still be untangled."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "log.jsonl")
+            log = k.SampleLog(path, 0).start()
+            log.write_sample(self.record())
+            log.close()
+
+            with open(path) as handle:
+                start = json.loads(handle.readline())
+
+        self.assertEqual(start["pid"], os.getpid())
+
     def test_unwritable_path_disables_logging_quietly(self):
         log = k.SampleLog("/proc/nonexistent/log.jsonl", 0).start()
         self.assertIsNotNone(log.failed)

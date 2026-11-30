@@ -2,6 +2,9 @@
 
 import argparse
 import contextlib
+import ctypes
+import errno
+import fcntl
 import io as io_module
 import json
 import os
@@ -9,6 +12,7 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import termios
@@ -1739,6 +1743,40 @@ LOG_PREFIX = "ktop-"
 LOG_SUFFIX = ".jsonl"
 
 
+def set_process_name(name="ktop"):
+    """
+    Make the process answer to its own name.
+
+    ktop runs as `python3 /usr/local/bin/ktop`, so the kernel records
+    comm as "python3" and `pgrep -x ktop` matches nothing -- a watchdog
+    built on it reports a dead sampler while ktop is sampling fine.
+    prctl(PR_SET_NAME) fixes the name the process tools look at.
+    """
+    PR_SET_NAME = 15
+
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(PR_SET_NAME, ctypes.c_char_p(name.encode()), 0, 0, 0)
+    except (OSError, AttributeError, ValueError):
+        pass                               # cosmetic; never fatal
+
+
+def lock_holder(handle):
+    """PID already holding a write lock on this file, if discoverable."""
+    try:
+        # struct flock: l_type, l_whence, l_start, l_len, l_pid
+        probe = struct.pack("hhqqi", fcntl.F_WRLCK, 0, 0, 0, 0)
+        result = fcntl.fcntl(handle, fcntl.F_GETLK, probe)
+        l_type, _, _, _, pid = struct.unpack("hhqqi", result)
+
+        if l_type != fcntl.F_UNLCK:
+            return pid
+    except (OSError, ValueError, struct.error):
+        pass
+
+    return None
+
+
 def default_log_dir():
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(
         os.path.expanduser("~"), ".local", "state"
@@ -1774,11 +1812,37 @@ class SampleLog:
 
             # Line buffered: a crash still leaves the last second on disk.
             self.handle = open(self.path, "a", buffering=1)
+
+            # Two samplers appending to one file interleave records from
+            # different instants, and a reader cannot tell them apart --
+            # it sees one sampler's idle line beside another's busy
+            # session stats. Take the file, or do not log to it.
+            if not self._take(self.handle):
+                return self
+
             self._link_latest(directory)
         except OSError as error:
             self.failed = error.strerror or "cannot write"
 
         return self
+
+    def _take(self, handle):
+        """Claim exclusive use of the log; False if another ktop has it."""
+        try:
+            fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                return True                # unlockable filesystem: carry on
+
+            holder = lock_holder(handle)
+            self.failed = (
+                f"in use by pid {holder}" if holder else "in use by another ktop"
+            )
+            handle.close()
+            self.handle = None
+
+            return False
 
     def _link_latest(self, directory):
         """`latest.jsonl` -> this run, so a log is findable without ls."""
@@ -1819,7 +1883,12 @@ class SampleLog:
         """Emit the start record once, then samples without constants."""
         if not self.header:
             self.header = True
-            start = {"event": "start", "ktop": VERSION, "t": record.get("t")}
+            start = {
+                "event": "start",
+                "ktop": VERSION,
+                "pid": os.getpid(),
+                "t": record.get("t"),
+            }
             start.update(
                 {k: record[k] for k in LOG_STATIC if k in record}
             )
@@ -2025,6 +2094,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    set_process_name()
 
     if not shutil.which("nvidia-smi"):
         print(
@@ -2109,6 +2179,20 @@ def main(argv=None):
         signal.signal(sig, _exit_on_signal)
 
     saved_tty = None
+
+    # A headless run that cannot write its log produces nothing at all.
+    # Running on silently is worse than saying so: a second sampler
+    # pointed at a log another ktop holds would otherwise look alive
+    # while writing nowhere.
+    if headless and (log is None or log.failed):
+        reason = log.failed if log else "logging disabled"
+        print(
+            "ktop: nothing to do\n"
+            f"      cannot write the sample log: {reason}\n"
+            "      give a different path with --log",
+            file=sys.stderr,
+        )
+        return 1
 
     if headless:
         where = log.path if log and not log.failed else "(no log)"

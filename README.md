@@ -364,6 +364,26 @@ and `ktop` carries on.
 Note that records include the command lines of processes using the GPU, which
 contain whatever paths and arguments they were launched with.
 
+Only one `ktop` may write a given log. A second one pointed at the same path
+leaves it alone and says so -- `log off: in use by pid 1234` in the footer,
+or a refusal to start if it is headless and would otherwise produce nothing.
+Two samplers appending to one file interleave records from different
+instants, which reads as a sampler contradicting itself. The default path
+contains the pid, so instances started without `--log` never collide, and
+every log's `start` record names the writing process.
+
+### Watching ktop itself
+
+`ktop` sets its process name, so `pgrep -x ktop` and `pkill ktop` work even
+though it runs as `python3 /usr/local/bin/ktop`. Prefer liveness checks on
+the log rather than on the process -- a sampler that is running but no
+longer writing is the failure that matters:
+
+```bash
+# stale if the log has not grown since the last check
+wc -l < run.jsonl
+```
+
 ## Bottleneck classification
 
 The bottom row is a guess at what is actually limiting throughput,
