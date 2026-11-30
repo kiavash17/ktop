@@ -122,6 +122,37 @@ Verify DCGM can see your GPU:
 dcgmi discovery -l
 ```
 
+There is no flag to turn DCGM on. `ktop` connects in the background and
+uses DCGM whenever `dcgmi` can reach the host engine; the dashboard draws
+immediately either way and never waits on DCGM. If you start
+`nv-hostengine` while `ktop` is running, the DCGM row fills in within a
+few seconds — no restart needed.
+
+`ktop` holds a single `dcgmi dmon` stream open for the whole session
+(one host-engine connection), rather than spawning a new `dcgmi` per
+refresh. If samples stop arriving, the row reads
+`unavailable — no sample from DCGM — host engine stalled?`; if that
+persists with no `ktop` running, the host engine itself is hung:
+
+```bash
+dcgmi discovery -l                 # hangs or times out → engine is wedged
+sudo pkill -9 nv-hostengine && sudo nv-hostengine
+```
+
+To confirm the exact metrics `ktop` reads are available:
+
+```bash
+dcgmi dmon -e 1002,1003,1004,1005 -c 1   # SMACT, SMOCC, TENSOR, DRAM
+```
+
+`sudo nv-hostengine` does not survive a reboot. To start DCGM on boot,
+enable its systemd service (the unit name varies by DCGM version; check
+with `systemctl list-unit-files | grep -i dcgm`):
+
+```bash
+sudo systemctl enable --now nvidia-dcgm
+```
+
 ## Metrics
 
 | Metric | Meaning |

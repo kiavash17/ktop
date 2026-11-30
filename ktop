@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 VERSION = "0.1.2"
@@ -40,12 +41,13 @@ def c(text, color):
 # HELPERS
 # ─────────────────────────────────────────────
 
-def run(cmd):
+def run(cmd, timeout=5):
     try:
         return subprocess.check_output(
             cmd,
             stderr=subprocess.DEVNULL,
             text=True,
+            timeout=timeout,
         ).strip()
     except Exception:
         return ""
@@ -177,92 +179,179 @@ def fmt_pair(used, total, suffix):
 # DCGM
 # ─────────────────────────────────────────────
 
-def ensure_dcgm():
-    """
-    Make a best-effort attempt to make DCGM available.
+DCGM_FIELDS = "1002,1003,1004,1005"   # SMACT, SMOCC, TENSOR, DRAM
+DCGM_PROBE_TIMEOUT = 3                # seconds for any one-shot dcgmi call
+DCGM_RETRY_DELAY = 5                  # seconds between reconnect attempts
 
-    Behavior:
-      1. If dcgmi already works, do nothing.
-      2. If nv-hostengine exists, try starting it without sudo.
-      3. Retry DCGM.
-      4. If it still fails, continue without DCGM and return a useful hint.
+
+def parse_dmon_line(line, index):
+    fields = line.split()
+
+    if (
+        len(fields) >= 6
+        and fields[0] == "GPU"
+        and fields[1] == str(index)
+    ):
+        try:
+            return {
+                "smact": float(fields[2]) * 100,
+                "smocc": float(fields[3]) * 100,
+                "tensor": float(fields[4]) * 100,
+                "dram": float(fields[5]) * 100,
+            }
+        except ValueError:
+            pass
+
+    return None
+
+
+class DcgmStream:
+    """
+    One long-lived `dcgmi dmon` process, read by a background thread.
+
+    Spawning `dcgmi dmon -c 1` every frame opens a new host-engine
+    connection and re-arms the profiling watches each time; over a long
+    session that can back the host engine up badly. A single stream
+    costs one connection and one watch setup for the whole session.
+
+    The dashboard never waits on DCGM: latest() returns the newest
+    sample, or None plus a hint while connecting, stalled or unavailable.
 
     ktop never prompts for privileges.
     """
 
-    if not shutil.which("dcgmi"):
-        return False, "dcgmi not installed"
+    def __init__(self, index, interval):
+        self.index = index
+        self.delay_ms = max(100, int(interval * 1000))
+        # A sample older than this counts as stalled.
+        self.stale_after = max(5.0, 3 * interval)
 
-    # Is the host engine already reachable?
-    result = subprocess.run(
-        ["dcgmi", "discovery", "-l"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+        self.lock = threading.Lock()
+        self.sample = None
+        self.sample_time = 0.0
+        self.hint = "connecting…"
+        self.proc = None
+        self.stopping = False
 
-    if result.returncode == 0:
-        return True, None
+        self.thread = threading.Thread(target=self._loop, daemon=True)
 
-    # DCGM exists but isn't reachable. Try self-healing.
-    if not shutil.which("nv-hostengine"):
-        return False, "nv-hostengine not found"
+    def start(self):
+        if not shutil.which("dcgmi"):
+            self.hint = "dcgmi not installed"
+            return
 
-    try:
-        subprocess.run(
-            ["nv-hostengine"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+        self.thread.start()
 
-    time.sleep(0.5)
+    def latest(self):
+        with self.lock:
+            if self.sample is None:
+                return None, self.hint
 
-    # Retry after attempting startup.
-    result = subprocess.run(
-        ["dcgmi", "discovery", "-l"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+            if time.monotonic() - self.sample_time > self.stale_after:
+                return None, "no sample from DCGM — host engine stalled?"
 
-    if result.returncode == 0:
-        return True, None
+            return self.sample, None
 
-    return False, "run: sudo nv-hostengine"
+    def stop(self):
+        # Kill whatever dcgmi child is in flight (probe or stream) so
+        # ktop exits immediately even if the host engine is hung.
+        self.stopping = True
+        proc = self.proc
 
+        if proc and proc.poll() is None:
+            proc.terminate()
 
-def dcgm_stats(index):
-    out = run([
-        "dcgmi",
-        "dmon",
-        "-i",
-        str(index),
-        "-e",
-        "1002,1003,1004,1005",
-        "-c",
-        "1",
-    ])
-
-    for line in out.splitlines():
-        fields = line.split()
-
-        if (
-            len(fields) >= 6
-            and fields[0] == "GPU"
-            and fields[1] == str(index)
-        ):
             try:
-                return {
-                    "smact": float(fields[2]) * 100,
-                    "smocc": float(fields[3]) * 100,
-                    "tensor": float(fields[4]) * 100,
-                    "dram": float(fields[5]) * 100,
-                }
-            except ValueError:
-                pass
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
-    return None
+    def _run_quiet(self, cmd):
+        """Run a one-shot command with DCGM_PROBE_TIMEOUT; return its exit code or None."""
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
+        try:
+            return self.proc.wait(timeout=DCGM_PROBE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            return None
+
+    def _reachable(self):
+        """True if the host engine answers within DCGM_PROBE_TIMEOUT."""
+        return self._run_quiet(["dcgmi", "discovery", "-l"]) == 0
+
+    def _set_hint(self, hint):
+        with self.lock:
+            self.sample = None
+            self.hint = hint
+
+    def _try_start_hostengine(self):
+        # Best effort, no sudo: only works if the user may run it.
+        if not shutil.which("nv-hostengine"):
+            return
+
+        self._run_quiet(["nv-hostengine"])
+        time.sleep(0.5)
+
+    def _loop(self):
+        tried_hostengine = False
+
+        while not self.stopping:
+            if not self._reachable():
+                if not tried_hostengine:
+                    tried_hostengine = True
+                    self._try_start_hostengine()
+                    continue
+
+                self._set_hint("run: sudo nv-hostengine")
+                time.sleep(DCGM_RETRY_DELAY)
+                continue
+
+            self._stream()
+
+            if not self.stopping:
+                self._set_hint("DCGM stream ended — reconnecting")
+                time.sleep(DCGM_RETRY_DELAY)
+
+    def _stream(self):
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    "dcgmi", "dmon",
+                    "-i", str(self.index),
+                    "-e", DCGM_FIELDS,
+                    "-d", str(self.delay_ms),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError:
+            return
+
+        for line in self.proc.stdout:
+            if self.stopping:
+                break
+
+            sample = parse_dmon_line(line, self.index)
+
+            if sample is not None:
+                with self.lock:
+                    self.sample = sample
+                    self.sample_time = time.monotonic()
+                    self.hint = None
+
+        self.proc.wait()
+
 
 
 # ─────────────────────────────────────────────
@@ -746,8 +835,10 @@ def main(argv=None):
         )
         return 1
 
+    # DCGM connects in the background; the dashboard never waits on it.
     # Missing or unreachable DCGM is not fatal; the dashboard says so.
-    dcgm_ready, dcgm_hint = ensure_dcgm()
+    dcgm_stream = DcgmStream(index, args.interval)
+    dcgm_stream.start()
 
     previous_cpu = read_cpu()
     previous_disk = read_diskstats()
@@ -776,7 +867,7 @@ def main(argv=None):
 
             previous_time = now
 
-            dcgm = dcgm_stats(index) if dcgm_ready else None
+            dcgm, dcgm_hint = dcgm_stream.latest()
 
             draw(
                 cpu=cpu,
@@ -799,6 +890,8 @@ def main(argv=None):
         pass
 
     finally:
+        dcgm_stream.stop()
+
         # Restore cursor and terminal formatting
         sys.stdout.write(RESET)
         sys.stdout.write("\033[?25h")
