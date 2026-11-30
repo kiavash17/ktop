@@ -275,7 +275,19 @@ lower than the number of busy threads.
 
 Each line carries every input the classifier saw plus the verdict it reached,
 so a run can be replayed afterwards -- including asking what a different
-threshold would have said, without re-running the job. Command lines are
+threshold would have said, without re-running the job.
+
+It also carries the same session-level diagnosis the wide layout shows, so a
+script gets the conclusion rather than re-deriving a weaker one:
+
+```json
+{"session_s": 720.0, "smact_mean": 71.0, "runs": 7,
+ "limit": "serial-bound", "limit_pct": 46.0, "runner": "GPU", "runner_pct": 33.0}
+```
+
+`limit` is `null` when nothing but symptoms were seen, and `runner` is `null`
+when the runner-up was below the floor for naming it -- distinguishable from
+a field that was simply absent. Command lines are
 written once per process change rather than on every sample, as `{"event":
 "procs", ...}` lines.
 

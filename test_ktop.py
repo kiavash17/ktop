@@ -521,6 +521,81 @@ class TestSummary(unittest.TestCase):
         self.assertNotIn("limit", row)
 
 
+class TestDiagnosisReachesTheLog(unittest.TestCase):
+    """
+    The dashboard and the log must say the same thing.
+
+    The session verdict used to be computed inside the drawing code, so
+    a headless run never produced it and a script had to reimplement
+    four rules to get a weaker version. Both now read session_summary().
+    """
+
+    def session(self, verdicts, total, runs=1):
+        return {
+            "start": k.time.monotonic() - 720,
+            "fed": 71.0 * total,
+            "total": total,
+            "verdicts": dict(verdicts),
+            "pids": set(range(runs)),
+        }
+
+    def logged(self, session):
+        return k.sample_record(
+            when="2026-11-30T06:00:00+0000", index=0, gpu=dict(GPU),
+            dcgm=dict(DCGM), cpu=150.0, cpu_max=70.0, cpu_pegged=0,
+            threads=12, ram=(10.1, 83.5), io=(0, 0), procs=[],
+            verdict="gpu-compute", detail="GPU SMs saturated",
+            session=session,
+        )
+
+    def test_logged_diagnosis_matches_the_rendered_one(self):
+        session = self.session(
+            {"serial-bound": 1581, "gpu-compute": 1169}, 2750, runs=7
+        )
+        # Order matters and mirrors main(): draw() advances the session
+        # totals, then the record is written from the same state.
+        row = next(
+            line for line in render(**frame_args(wide=True, session=session))
+            if "BOTTLENECK" in line
+        )
+        record = self.logged(session)
+
+        self.assertIn(
+            f"limit {record['limit']} {record['limit_pct']:.0f}%", row
+        )
+        self.assertIn(
+            f"/ {record['runner']} {record['runner_pct']:.0f}%", row
+        )
+
+    def test_diagnosis_is_logged_without_a_wide_layout(self):
+        """Headless runs draw nothing, and still have to produce it."""
+        record = self.logged(
+            self.session({"serial-bound": 600, "gpu-compute": 400}, 1000)
+        )
+        self.assertEqual(record["limit"], "serial-bound")
+        self.assertEqual(record["runner"], "GPU")
+
+    def test_marginal_runner_up_is_null_not_omitted(self):
+        """A reader should not have to tell 'absent' from 'too small'."""
+        record = self.logged(
+            self.session({"serial-bound": 600, "gpu-compute": 60}, 1000)
+        )
+        self.assertIn("runner", record)
+        self.assertIsNone(record["runner"])
+
+    def test_symptom_only_session_has_no_limit(self):
+        record = self.logged(self.session({"idle": 100}, 100))
+        self.assertIsNone(record["limit"])
+        self.assertEqual(record["smact_mean"], 71.0)
+
+    def test_summary_of_empty_session(self):
+        self.assertIsNone(k.session_summary(None))
+        self.assertIsNone(k.session_summary(
+            {"start": 0.0, "fed": 0.0, "total": 0,
+             "verdicts": {}, "pids": set()}
+        ))
+
+
 class TestSession(unittest.TestCase):
     """Headless runs must keep the same running totals as drawn ones."""
 

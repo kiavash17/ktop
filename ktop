@@ -1140,72 +1140,34 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
     # The live verdict is deliberately per-sample: a multi-phase job
     # really is memory-bound in one phase and compute-bound in the next.
     # The wide layout adds what it has mostly been, so both are visible.
-    # Counted over the whole session, not a rolling window: "fed 0% for
-    # 18m" is what tells you to go change something, where the same
+    # Counted over the whole session, not a rolling window: "smact 0%
+    # for 18m" is what tells you to go change something, where the same
     # figure over 30s could be one quiet phase.
     summary = []
 
     update_session(session, dcgm, verdict, procs)
 
     if wide and session and session["total"] > 1:
-        total = session["total"]
+        diagnosis = session_summary(session)
 
         parts = [
             format_span(time.monotonic() - session["start"]),
-            f"smact {session['fed'] / total:.0f}%",
+            f"smact {diagnosis['smact_mean']:.0f}%",
         ]
 
-        runs = len(session["pids"])
-        churn = f"{runs} runs" if runs > 1 else None
+        churn = f"{diagnosis['runs']} runs" if diagnosis["runs"] > 1 else None
 
         if churn:
             parts.append(churn)
 
-        # Name the limit by resource, ignoring verdicts that only
-        # restate the symptom. Shares are of the whole session, so a
-        # rare cause never reads as if it were the common case.
-        causes = {}
-        members = {}
-
-        for name, n in session["verdicts"].items():
-            if name in SYMPTOM_VERDICTS:
-                continue
-
-            resource = VERDICT_RESOURCE.get(name, name)
-            causes[resource] = causes.get(resource, 0) + n
-            members.setdefault(resource, {})[name] = n
-
-        def label_for(resource):
-            """Name the verdict when one clearly owns its group."""
-            inner = members[resource]
-            best = max(inner, key=inner.get)
-
-            if inner[best] >= GROUP_DOMINANT * causes[resource]:
-                return best
-
-            return resource
-
         limit = ""
         runner = ""
 
-        if causes:
-            ranked = sorted(causes.items(), key=lambda kv: -kv[1])
-            top, n = ranked[0]
-            limit = f"limit {label_for(top)} {100.0 * n / total:.0f}%"
+        if diagnosis["limit"]:
+            limit = f"limit {diagnosis['limit']} {diagnosis['limit_pct']:.0f}%"
 
-            # A job that alternates has no single answer, and the split
-            # is the sentence worth reading: "host 45% / GPU 33%" says
-            # the GPU was properly busy a third of the time, which one
-            # number cannot.
-            if len(ranked) > 1:
-                second, m = ranked[1]
-                share = 100.0 * m / total
-
-                if share >= RATIO_MIN:
-                    # Resource name, not the verdict: the primary says
-                    # what to go fix, the runner-up is context for how
-                    # much of the session it was not the problem.
-                    runner = f" / {second} {share:.0f}%"
+        if diagnosis["runner"]:
+            runner = f" / {diagnosis['runner']} {diagnosis['runner_pct']:.0f}%"
 
         # Everything here is dim context, so when it will not fit, drop
         # pieces by value rather than clipping a percentage mid-digit:
@@ -1298,6 +1260,73 @@ def update_session(session, dcgm, verdict, procs):
         session["fed"] += dcgm["smact"]
 
     session["verdicts"][verdict] = session["verdicts"].get(verdict, 0) + 1
+
+
+def session_summary(session):
+    """
+    The session-level diagnosis, as one dict.
+
+    Built here rather than inside the drawing code so that the log and
+    the dashboard say the same thing. An agent reading the log would
+    otherwise have to reimplement four rules to reach the same sentence
+    -- symptom exclusion, resource grouping, group dominance and the
+    floor on naming a runner-up -- and the two would drift apart.
+    """
+    if not session or not session["total"]:
+        return None
+
+    total = session["total"]
+
+    causes = {}
+    members = {}
+
+    for name, n in session["verdicts"].items():
+        if name in SYMPTOM_VERDICTS:
+            continue
+
+        resource = VERDICT_RESOURCE.get(name, name)
+        causes[resource] = causes.get(resource, 0) + n
+        members.setdefault(resource, {})[name] = n
+
+    # Rounded here, once: both consumers then format the same number,
+    # so the log and the dashboard cannot disagree by a rounding step.
+    diagnosis = {
+        "smact_mean": round(session["fed"] / total, 1),
+        "runs": len(session["pids"]),
+        "limit": None,
+        "limit_pct": None,
+        "runner": None,
+        "runner_pct": None,
+    }
+
+    if not causes:
+        return diagnosis
+
+    ranked = sorted(causes.items(), key=lambda kv: -kv[1])
+    top, n = ranked[0]
+
+    # Name the verdict when one clearly owns its group: "serial-bound"
+    # is a nudge to go parallelise, where "host" is the honest answer
+    # when two siblings are tied.
+    inner = members[top]
+    best = max(inner, key=inner.get)
+
+    diagnosis["limit"] = best if inner[best] >= GROUP_DOMINANT * causes[top] else top
+    diagnosis["limit_pct"] = round(100.0 * n / total, 1)
+
+    # A job that alternates has no single answer and the split is the
+    # sentence worth reading. The runner-up is named by resource: the
+    # primary says what to fix, this says how much of the run it was not
+    # the problem.
+    if len(ranked) > 1:
+        second, m = ranked[1]
+        share = 100.0 * m / total
+
+        if share >= RATIO_MIN:
+            diagnosis["runner"] = second
+            diagnosis["runner_pct"] = round(share, 1)
+
+    return diagnosis
 
 
 def format_span(seconds):
@@ -1556,14 +1585,18 @@ def sample_record(*, when, index, gpu, dcgm, cpu, cpu_max, cpu_pegged,
         "pids": sorted(p[0] for p in procs),
     }
 
-    if session:
+    diagnosis = session_summary(session)
+
+    if diagnosis:
+        # The same verdict the dashboard shows, so a script reading the
+        # log reaches the diagnosis rather than re-deriving a weaker one.
         record["session_s"] = round(time.monotonic() - session["start"], 1)
-        record["smact_mean"] = round(
-            session["fed"] / max(1, session["total"]), 1
-        )
-        # Distinct GPU processes so far: a pipeline relaunching per unit
-        # of work pays its model load every time.
-        record["runs"] = len(session["pids"])
+        record["smact_mean"] = diagnosis["smact_mean"]
+        record["runs"] = diagnosis["runs"]
+        record["limit"] = diagnosis["limit"]
+        record["limit_pct"] = diagnosis["limit_pct"]
+        record["runner"] = diagnosis["runner"]
+        record["runner_pct"] = diagnosis["runner_pct"]
 
     if gpu:
         record.update({
