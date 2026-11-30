@@ -6,22 +6,45 @@ A lightweight terminal dashboard for NVIDIA compute jobs.
 
 ```text
 +------------------------------------------------------------------------+
-| GPU    A100            UTIL   98%    VRAM   25.3/40.0G   TEMP   51C    |
-| POWER  162/400W        CLOCK  1410MHz                                  |
+| GPU    A100            UTIL   68%    VRAM   5.2/40.0G    TEMP   55C    |
+| POWER  214/400W        CLOCK  1410MHz                                  |
+| PROC   345656  python3.11 boltz predict seed3 --out_dir _   67%   5.2G |
 +------------------------------------------------------------------------+
-| SMACT  47.5%           SMOCC  4.1%    TENSOR  12.2%   DRAM   39.7%     |
+| SMACT  55.4% ████▆▅▅▅  SMOCC  16.9%   TENSOR  0.1%    DRAM   8.4%      |
 +------------------------------------------------------------------------+
-| CPU    286% / 1200%    RAM    7.2/83.5G                                |
+| CPU    129% / 1200% ▂▂▂▂▂▂▂▂  MAXCORE 100%     RAM    9.3/83.5G        |
 +------------------------------------------------------------------------+
-| I/O    READ   0 B/s           WRITE   31.6 MB/s                        |
+| I/O    READ   0 B/s           WRITE   187.8 KB/s                       |
 +------------------------------------------------------------------------+
-| BOTTLENECK  sync-bound          gaps between kernel launches           |
+| BOTTLENECK  serial-bound      GIL or single-threaded host code         |
 +------------------------------------------------------------------------+
+q  quit    h  history 8s    gpu 0    1s
 ```
 
-That frame is the reason `ktop` exists. `nvidia-smi` reports **98%
-utilization**, but SMACT says the SMs were actually active **47.5%** of
-the time — the GPU spent half the interval waiting.
+That frame is the reason `ktop` exists, and every number in it is real.
+`nvidia-smi` would report **68% utilization** and stop there. `ktop` adds
+that the SMs were actually active **55.4%** of the time, that `TENSOR` is
+0.1% so none of it is on the fast path, and — in the row that matters —
+that one core is pinned at **100%** while the other eleven idle. The
+verdict names the cause rather than the symptom: single-threaded host
+code, not a GPU problem.
+
+On a terminal 120 columns or wider it folds into a shorter, denser layout
+and adds FP32 pipe activity plus a running session summary:
+
+```text
+| GPU    A100            UTIL   100%   VRAM   5.2/40.0G    TEMP   59C   POWER  321/400W        CLOCK  1410MHz          |
+| PROC   345656  python3.11 boltz predict seed3 --out_dir _batch_seed3 --recycling_steps 3 --sampling_ste   99%   5.2G |
++----------------------------------------------------------------------------------------------------------------------+
+| SMACT  95.7% ▅▅▅▅▅▅▅███████    SMOCC  67.3%   TENSOR  4.6%    DRAM   46.8%   FP32   7.6%                             |
++----------------------------------------------------------------------------------------------------------------------+
+| CPU    140% / 1200% ▂▂▂▂▂▂▂▂▂▂▂▂▂▂    MAXCORE 100%     RAM  9.3/83.5G     I/O  READ  0 B/s       WRITE  187.8 KB/s   |
++----------------------------------------------------------------------------------------------------------------------+
+| BOTTLENECK  gpu-compute       GPU SMs saturated                    13s  smact 75%  limit serial-bound 50% / GPU 50%  |
+```
+
+Same job, seconds later: the GPU is saturated now, and the session line
+says it has been that way for only half the run.
 
 ## Install
 
@@ -43,10 +66,17 @@ To uninstall:
 sudo rm /usr/local/bin/ktop
 ```
 
+`ktop` itself is a single file with no dependencies, so that is all it
+takes to run it. The repository also carries `test_ktop.py` and
+`calibrate.py`; clone it if you want those.
+
 ## Usage
 
 ```text
-usage: ktop [-h] [-v] [-i SECONDS] [-g INDEX]
+usage: ktop [-h] [-v] [-i SECONDS] [-g INDEX] [--log PATH] [--headless]
+            [--no-log]
+
+A lightweight terminal dashboard for NVIDIA compute jobs.
 
 options:
   -h, --help            show this help message and exit
@@ -55,6 +85,14 @@ options:
                         refresh interval in seconds (default: 1.0)
   -g INDEX, --gpu INDEX
                         index of the GPU to monitor (default: 0)
+  --log PATH            write one JSON record per sample here
+                        (default: ~/.local/state/ktop/ktop-<time>-<pid>.jsonl)
+  --headless            sample and log without drawing; implied when stdout is
+                        not a terminal, so ktop can be run from a script or an
+                        agent
+  --no-log              do not write a sample log
+
+Press q or Ctrl-C to quit.
 ```
 
 ```bash
@@ -89,14 +127,20 @@ sudo install -m 755 ktop /usr/local/bin/ktop
 
 `nvidia-smi` GPU utilization alone can be misleading when diagnosing compute workloads.
 
-`ktop` adds DCGM profiling metrics such as:
+`ktop` adds DCGM profiling metrics, which NVML-based tools cannot read at
+all:
 
-- **SMACT** — SM activity
+- **SMACT** — fraction of time the SMs were active
 - **SMOCC** — SM occupancy
 - **TENSOR** — Tensor Core activity
-- **DRAM** — GPU memory activity
+- **DRAM** — GPU memory-interface activity
+- **FP32** — FP32 pipe activity, which separates "working on the slow
+  path" from "stalled"
 
-alongside the basic system metrics needed to quickly see whether a workload is GPU-, CPU-, memory-, or I/O-heavy.
+alongside what it takes to find the cause on the host: which processes
+hold the GPU and how much of it they use, the busiest single core (two
+cores at 75% and one pinned core both read 150% in aggregate), whether
+clocks are being cut by heat or a power cap, and disk throughput.
 
 It then goes one step further and names the likely bottleneck — see
 [Bottleneck classification](#bottleneck-classification).
@@ -112,7 +156,7 @@ Required:
 
 Optional:
 
-- NVIDIA DCGM (`dcgmi`) — for the SMACT / SMOCC / TENSOR / DRAM row
+- NVIDIA DCGM (`dcgmi`) — for the SMACT / SMOCC / TENSOR / DRAM / FP32 row
 
 Without DCGM, `ktop` still runs; the profiling row reads `unavailable`
 along with a hint about what to do:
@@ -175,11 +219,12 @@ sudo systemctl enable --now nvidia-dcgm
 | TEMP | GPU temperature |
 | CLOCK | SM clock |
 | PROC | Processes on the GPU: PID, command, SM%, VRAM (top 3; hidden when idle) |
-| SMACT | Fraction of time SMs are active; the dim `▁▃▇` trail is the last 8 samples |
+| SMACT | Fraction of time SMs are active; the dim `▁▃▇` trail is recent history |
 | SMOCC | Average SM occupancy |
 | TENSOR | Tensor Core activity |
 | DRAM | GPU memory-interface activity |
-| CPU | Aggregate CPU utilization; 1200% = all 12 logical CPUs busy; dim trail = last 8 samples |
+| FP32 | FP32 pipe activity (wide layout; otherwise quoted in the verdict when it decides one) |
+| CPU | Aggregate CPU utilization; 1200% = all 12 logical CPUs busy; dim trail = recent history |
 | MAXCORE | Busiest single core, and `xN` when N cores are pegged (>=90%) |
 | RAM | Host memory used / total |
 | I/O | Aggregate block-device read/write throughput |
@@ -277,6 +322,7 @@ derived from the numbers above it:
 
 | Verdict | Meaning |
 |---|---|
+| `unavailable` | DCGM is not reachable, so there is nothing to classify from |
 | `idle` | Nothing is running |
 | `gpu-compute` | GPU SMs saturated; this is the good case |
 | `tensor-bound` | Saturating tensor cores; also the good case |
@@ -311,9 +357,17 @@ host-device synchronization, or an algorithm without much parallelism to
 expose.
 
 **This is a heuristic, not a profiler.** It reads the same one-second
-samples shown above it and points at a suspect. The thresholds live at
-the top of the classifier section in the script and are meant to be tuned
-against real runs. For a real answer, reach for Nsight Systems.
+samples shown above it and points at a suspect. For the kernel-level
+answer, reach for Nsight Systems or Nsight Compute.
+
+The thresholds live at the top of the classifier section in the script.
+Five of them -- `SMACT_IDLE`, `SMACT_LOW`, `SMACT_BUSY`, `SMOCC_LOW` and
+`CORE_PINNED` -- have been measured against recorded runs and sit in
+distribution valleys; `FP32_BUSY` was moved after the data showed it on
+the edge of a mode. Four are still unmeasured because no recorded
+workload crossed them. See
+[Calibrating the thresholds](#calibrating-the-thresholds) for which, and
+for how to check them against your own runs.
 
 Note that `TENSOR` near zero is not itself a problem: an fp32 or
 non-matmul workload will sit near zero there while running perfectly
@@ -364,11 +418,23 @@ the throttle verdicts remain guesses: no recorded workload crossed them.
 
 ## Status
 
-Early release.
+Usable, and used daily on the machine it was written for. 49 tests, no
+dependencies beyond the standard library.
 
-`ktop` is intentionally focused on Linux systems with NVIDIA GPUs and DCGM. It is not intended to be a general-purpose replacement for `htop` or `btop`.
+Known limits, in the order they are likely to matter to you:
 
-It shows one GPU at a time; use `--gpu` to pick which one.
+- **One GPU at a time.** Use `--gpu` to pick which. There is no combined
+  view of a multi-GPU node, so imbalance across cards is invisible.
+- **Tested on one configuration**: a single A100, driver 535, DCGM 3.3.9,
+  12 cores. The fallbacks for missing DCGM fields, older drivers and
+  unusual terminals exist and are unit-tested, but have not been run
+  against real alternative hardware.
+- **Four classifier thresholds are still unmeasured** -- see
+  [Calibrating the thresholds](#calibrating-the-thresholds).
+
+`ktop` is intentionally focused on Linux systems with NVIDIA GPUs and
+DCGM. It is not meant to replace `htop` or `btop` for host monitoring,
+`nvitop` for per-process GPU detail, or Nsight for kernel-level work.
 
 ## License
 
