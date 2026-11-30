@@ -236,6 +236,27 @@ ktop --log run.jsonl     # somewhere specific
 ktop --no-log            # off
 ```
 
+### Unattended runs
+
+With no terminal attached there is no dashboard to draw, so `ktop` samples
+and logs instead of refusing to start. A script or an agent can leave it
+running over a job:
+
+```bash
+ktop --log run.jsonl &          # headless: no dashboard, just the log
+BOLTZ_PID=$!
+tail -f run.jsonl | jq -rc 'select(.smact) | {t, verdict, smact, runs}'
+```
+
+`--headless` forces the same behaviour when a terminal is attached. Alerting
+is left to whatever reads the stream, since the log already carries the
+verdict:
+
+```bash
+tail -f run.jsonl \
+  | jq -r 'select(.verdict == "thermal-throttled" or .smact < 5) | .t + " " + .verdict'
+```
+
 About 45 MB per day at the default 1 s interval (measured, not estimated).
 Constants -- core count, VRAM and RAM totals, power limit -- are written once
 in a `{"event": "start"}` record rather than on every line. Runs older than 7 days are

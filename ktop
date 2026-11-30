@@ -1144,18 +1144,7 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
     # figure over 30s could be one quiet phase.
     summary = []
 
-    if session is not None:
-        session["total"] += 1
-
-        # Distinct GPU processes seen. A pipeline that shells out per
-        # unit of work pays its model load every time, and that shows up
-        # as a low fed% with nothing obviously wrong.
-        session["pids"].update(p[0] for p in procs)
-
-        if dcgm:
-            session["fed"] += dcgm["smact"]
-
-        session["verdicts"][verdict] = session["verdicts"].get(verdict, 0) + 1
+    update_session(session, dcgm, verdict, procs)
 
     if wide and session and session["total"] > 1:
         total = session["total"]
@@ -1260,6 +1249,24 @@ def terminal_size():
     # A pty with no winsize reports 0x0; drawing into that clips
     # every line to nothing.
     return (size.columns or COMPACT_WIDTH, size.lines or FALLBACK_ROWS)
+
+
+def update_session(session, dcgm, verdict, procs):
+    """Running totals behind the summary line and the log's session fields."""
+    if session is None:
+        return
+
+    session["total"] += 1
+
+    # Distinct GPU processes seen. A pipeline that shells out per unit of
+    # work pays its model load every time, which otherwise shows up only
+    # as a low mean with nothing obviously wrong.
+    session["pids"].update(p[0] for p in procs)
+
+    if dcgm:
+        session["fed"] += dcgm["smact"]
+
+    session["verdicts"][verdict] = session["verdicts"].get(verdict, 0) + 1
 
 
 def format_span(seconds):
@@ -1620,6 +1627,13 @@ def parse_args(argv=None):
     )
 
     parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="sample and log without drawing; implied when stdout is not "
+             "a terminal, so ktop can be run from a script or an agent",
+    )
+
+    parser.add_argument(
         "--no-log",
         action="store_true",
         help="do not write a sample log",
@@ -1651,8 +1665,18 @@ def main(argv=None):
         )
         return 1
 
-    if not sys.stdout.isatty():
-        print("ktop: interactive terminal required", file=sys.stderr)
+    # Without a terminal there is no dashboard to draw, but the sample
+    # log is still worth having -- that is how an unattended run gets
+    # looked at afterwards. Only refuse when there would be no output
+    # of any kind.
+    headless = args.headless or not sys.stdout.isatty()
+
+    if headless and args.no_log:
+        print(
+            "ktop: nothing to do\n"
+            "      headless runs write the sample log; drop --no-log",
+            file=sys.stderr,
+        )
         return 1
 
     index = args.gpu
@@ -1692,19 +1716,27 @@ def main(argv=None):
 
     time.sleep(0.25)
 
-    # Like htop: draw on the terminal's alternate screen, which has no
-    # scrollback, and redraw in place. The previous terminal contents
-    # come back on exit. Hide the cursor while running.
-    sys.stdout.write(ALT_SCREEN_ON + CURSOR_HIDE + WRAP_OFF)
-    sys.stdout.flush()
-
-    # Closing the terminal or `kill` should restore the screen too.
+    # Closing the terminal or `kill` should still restore the screen and
+    # close the log, so turn both signals into an orderly exit.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _exit_on_signal)
 
-    # Stop the terminal echoing keystrokes (and scroll-wheel arrow keys)
-    # over the dashboard. cbreak keeps Ctrl-C working.
-    saved_tty = quiet_keyboard()
+    saved_tty = None
+
+    if headless:
+        where = log.path if log and not log.failed else "(no log)"
+        print(f"ktop {VERSION}: sampling gpu {index} -> {where}",
+              file=sys.stderr, flush=True)
+    else:
+        # Like htop: draw on the terminal's alternate screen, which has
+        # no scrollback, and redraw in place. The previous terminal
+        # contents come back on exit. Hide the cursor while running.
+        sys.stdout.write(ALT_SCREEN_ON + CURSOR_HIDE + WRAP_OFF)
+        sys.stdout.flush()
+
+        # Stop the terminal echoing keystrokes (and scroll-wheel arrow
+        # keys) over the dashboard. cbreak keeps Ctrl-C working.
+        saved_tty = quiet_keyboard()
 
     history = {"cpu": [], "smact": []}
     bucket = SPARK_BUCKETS[0]
@@ -1747,30 +1779,42 @@ def main(argv=None):
             gpu = gpu_stats(index)
             ram = memory_stats()
 
-            frame = io.StringIO()
-
-            with contextlib.redirect_stdout(frame):
-                verdict, detail = draw(
-                    cpu=cpu,
-                    threads=threads,
-                    ram=ram,
+            if headless:
+                verdict, detail, _ = classify(
                     gpu=gpu,
                     dcgm=dcgm,
+                    cpu=cpu,
+                    threads=threads,
                     io=(read_bps, write_bps),
-                    index=index,
-                    interval=args.interval,
-                    dcgm_hint=dcgm_hint,
-                    procs=procs,
-                    history=history,
-                    wide=terminal_size()[0] >= WIDE_WIDTH,
                     cpu_max=cpu_max,
                     cpu_pegged=cpu_pegged,
-                    session=session,
-                    log_hint=log.failed if log else None,
-                    bucket=bucket,
                 )
+                update_session(session, dcgm, verdict, procs)
+            else:
+                frame = io.StringIO()
 
-            show_frame(frame.getvalue())
+                with contextlib.redirect_stdout(frame):
+                    verdict, detail = draw(
+                    cpu=cpu,
+                        threads=threads,
+                        ram=ram,
+                        gpu=gpu,
+                        dcgm=dcgm,
+                        io=(read_bps, write_bps),
+                        index=index,
+                        interval=args.interval,
+                        dcgm_hint=dcgm_hint,
+                        procs=procs,
+                        history=history,
+                        wide=terminal_size()[0] >= WIDE_WIDTH,
+                        cpu_max=cpu_max,
+                        cpu_pegged=cpu_pegged,
+                        session=session,
+                        log_hint=log.failed if log else None,
+                        bucket=bucket,
+                    )
+
+                show_frame(frame.getvalue())
 
             if log:
                 now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -1794,6 +1838,14 @@ def main(argv=None):
 
             # Wait out the rest of the interval, swallowing any input;
             # q quits, h widens the history each glyph covers.
+            if headless:
+                remaining = start + args.interval - time.monotonic()
+
+                if remaining > 0:
+                    time.sleep(remaining)
+
+                continue
+
             action = wait_for_keys(start + args.interval)
 
             if action == "quit":
@@ -1814,9 +1866,10 @@ def main(argv=None):
         if log:
             log.close()
 
-        # Restore formatting, cursor and the original screen
-        sys.stdout.write(RESET + WRAP_ON + CURSOR_SHOW + ALT_SCREEN_OFF)
-        sys.stdout.flush()
+        if not headless:
+            # Restore formatting, cursor and the original screen
+            sys.stdout.write(RESET + WRAP_ON + CURSOR_SHOW + ALT_SCREEN_OFF)
+            sys.stdout.flush()
 
     return 0
 

@@ -462,6 +462,28 @@ class TestSampleLog(unittest.TestCase):
             self.assertTrue(os.path.exists(other))
 
 
+class TestSession(unittest.TestCase):
+    """Headless runs must keep the same running totals as drawn ones."""
+
+    def test_update_session_tracks_fed_pids_and_verdicts(self):
+        session = {"start": 0.0, "fed": 0.0, "total": 0,
+                   "verdicts": {}, "pids": set()}
+
+        k.update_session(session, dict(DCGM), "gpu-compute",
+                         [(1, 10.0, "a", 5.0)])
+        k.update_session(session, dict(DCGM, smact=0.0), "idle",
+                         [(2, 10.0, "b", 0.0)])
+
+        self.assertEqual(session["total"], 2)
+        self.assertEqual(session["pids"], {1, 2})
+        self.assertEqual(session["verdicts"],
+                         {"gpu-compute": 1, "idle": 1})
+        self.assertAlmostEqual(session["fed"], DCGM["smact"])
+
+    def test_update_session_tolerates_no_session(self):
+        k.update_session(None, dict(DCGM), "idle", [])
+
+
 class TestCli(unittest.TestCase):
 
     def test_rejects_nonsense_intervals(self):
@@ -470,11 +492,17 @@ class TestCli(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     k.parse_args(bad)
 
+    def test_headless_flag_exists(self):
+        """An agent with no terminal must be able to ask for sampling."""
+        self.assertTrue(k.parse_args(["--headless"]).headless)
+        self.assertFalse(k.parse_args([]).headless)
+
     def test_defaults(self):
         args = k.parse_args([])
         self.assertEqual(args.interval, k.DEFAULT_INTERVAL)
         self.assertEqual(args.gpu, k.DEFAULT_GPU)
         self.assertFalse(args.no_log)
+        self.assertFalse(args.headless)
 
 
 if __name__ == "__main__":
