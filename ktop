@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import re
 import select
@@ -15,7 +16,7 @@ import threading
 import time
 import tty
 
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 
 DEFAULT_INTERVAL = 1.0
 DEFAULT_GPU = 0
@@ -245,16 +246,34 @@ def command_of(pid):
 
 
 SPARK = "▁▂▃▄▅▆▇█"
-SPARK_LEN = 8                              # samples shown (doubled when wide)
-HISTORY_LEN = 30                           # samples kept: sparklines,
-                                           # duty cycle, verdict window
+SPARK_LEN = 8                              # glyphs shown (doubled when wide)
+
+# Seconds of history per glyph, cycled with `h`. A 16-glyph line spans
+# 16s, 80s or 4 minutes: long enough to see a pipeline that cycles
+# every half minute, which the default window cannot show.
+SPARK_BUCKETS = (1, 5, 15)
+
+HISTORY_LEN = 2 * SPARK_LEN * SPARK_BUCKETS[-1]   # samples kept
 
 
-def sparkline(values, top, length=SPARK_LEN):
-    """Tiny history graph scaled 0..top; fills left to right up to `length`."""
+def sparkline(values, top, length=SPARK_LEN, bucket=1):
+    """
+    Tiny history graph scaled 0..top; fills left to right up to `length`.
+
+    With bucket > 1 each glyph is the mean of that many samples, so the
+    same width covers a longer span.
+    """
+    window = values[-length * bucket:]
+
+    if bucket > 1:
+        window = [
+            sum(window[i:i + bucket]) / len(window[i:i + bucket])
+            for i in range(0, len(window), bucket)
+        ][-length:]
+
     bars = ""
 
-    for v in values[-length:]:
+    for v in window:
         level = 0 if not top else min(max(v / top, 0), 1)
         bars += SPARK[round(level * (len(SPARK) - 1))]
 
@@ -674,7 +693,19 @@ def format_rate(bps):
 # briefly, everyone waits — no single resource looks saturated. These
 # thresholds separate "nothing is busy" from "something is the limit".
 #
-# They are starting points, not measurements. Tune them against real runs.
+# Checked against ~48 min of recorded samples with calibrate.py:
+#
+#   measured, sit in distribution valleys (<=1% of samples within ±2, so
+#   small changes flip almost nothing): SMACT_IDLE, SMACT_LOW,
+#   SMACT_BUSY, SMOCC_LOW, CORE_PINNED.
+#
+#   FP32_BUSY was 30.0, which landed on the leading edge of a 769-sample
+#   mode at 30-32% and put 22% of samples within ±2 of the boundary. The
+#   valley is 10-30%, so it moved to 20.0.
+#
+#   still guesses, because no recorded workload crossed them:
+#   TENSOR_BOUND, DRAM_BOUND, IO_BOUND, and the throttle verdicts. Run
+#   calibrate.py again after a tensor-core or bandwidth-bound job.
 
 SMACT_IDLE = 5.0          # below this the GPU is doing essentially nothing
 SMACT_LOW = 10.0          # SMs almost never active
@@ -685,7 +716,7 @@ DRAM_BOUND = 60.0         # memory interface is the limit
 DRAM_LOW = 25.0
 TENSOR_BOUND = 40.0       # tensor pipes are the limit
 TENSOR_IDLE = 5.0         # tensor cores essentially unused
-FP32_BUSY = 30.0          # FP32 CUDA cores carrying the arithmetic
+FP32_BUSY = 20.0          # FP32 CUDA cores carrying the arithmetic
 
 CPU_WORKING = 10.0        # host doing real work, machine-wide
 CPU_SATURATED = 85.0      # percent of every core
@@ -878,6 +909,26 @@ MAX_PROCS = 3                              # GPU process lines shown
 # what was limiting things in the samples that had an answer.
 SYMPTOM_VERDICTS = ("idle", "underutilized", "unavailable")
 
+# The session summary names the resource, not the verdict. Over minutes
+# the useful question is where to look; which flavour of host limit it
+# was belongs to the live verdict beside it. Grouping also stops two
+# near-tied siblings (serial-bound 13%, cpu-bound 12%) from splitting
+# the vote and reporting a 13% plurality as "the limit".
+GROUP_DOMINANT = 0.7      # one verdict owning its resource group
+
+VERDICT_RESOURCE = {
+    "gpu-compute": "GPU",
+    "tensor-bound": "GPU",
+    "occupancy-limited": "GPU",
+    "vram-bandwidth": "VRAM",
+    "cpu-bound": "host",
+    "serial-bound": "host",
+    "io-bound": "disk",
+    "thermal-throttled": "clocks",
+    "power-capped": "clocks",
+    "sync-bound": "launch gaps",
+}
+
 
 def set_width(width):
     global WIDTH, INNER, RULE
@@ -897,7 +948,7 @@ def row(*cells):
 
 def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
          procs=(), history=None, wide=False, cpu_max=0.0, cpu_pegged=0,
-         session=None):
+         session=None, log_hint=None, bucket=1):
     history = history or {}
     set_width(WIDE_WIDTH if wide else COMPACT_WIDTH)
 
@@ -907,6 +958,7 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
 
     # Wide layout: twice the history in the same visual weight.
     spark_len = SPARK_LEN * 2 if wide else SPARK_LEN
+    span = spark_len * bucket * interval
     spark_extra = spark_len - SPARK_LEN
 
     print(c(RULE, CYAN))
@@ -981,7 +1033,9 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
     # ── DCGM ─────────────────────────────────
 
     if dcgm:
-        smact_spark = sparkline(history.get("smact", []), 100, spark_len)
+        smact_spark = sparkline(
+            history.get("smact", []), 100, spark_len, bucket
+        )
 
         print(row(
             cell(c("SMACT", CYAN), LABEL),
@@ -1022,7 +1076,9 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
 
     ram_used, ram_total = ram
     read_bps, write_bps = io
-    cpu_spark = sparkline(history.get("cpu", []), threads * 100, spark_len)
+    cpu_spark = sparkline(
+        history.get("cpu", []), threads * 100, spark_len, bucket
+    )
 
     cpu_cells = [
         cell(c("CPU", CYAN), LABEL),
@@ -1091,8 +1147,13 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
     if session is not None:
         session["total"] += 1
 
-        if dcgm and dcgm["smact"] >= SMACT_IDLE:
-            session["fed"] += 1
+        # Distinct GPU processes seen. A pipeline that shells out per
+        # unit of work pays its model load every time, and that shows up
+        # as a low fed% with nothing obviously wrong.
+        session["pids"].update(p[0] for p in procs)
+
+        if dcgm:
+            session["fed"] += dcgm["smact"]
 
         session["verdicts"][verdict] = session["verdicts"].get(verdict, 0) + 1
 
@@ -1101,22 +1162,53 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
 
         parts = [
             format_span(time.monotonic() - session["start"]),
-            f"fed {100.0 * session['fed'] / total:.0f}%",
+            f"smact {session['fed'] / total:.0f}%",
         ]
 
-        # Name the limit, ignoring verdicts that only restate the
-        # symptom. The share is of the whole session either way, so a
+        runs = len(session["pids"])
+        churn = f"{runs} runs" if runs > 1 else None
+
+        if churn:
+            parts.append(churn)
+
+        # Name the limit by resource, ignoring verdicts that only
+        # restate the symptom. The share is of the whole session, so a
         # rare cause never reads as if it were the common case.
-        causes = {
-            name: n
-            for name, n in session["verdicts"].items()
-            if name not in SYMPTOM_VERDICTS
-        } or session["verdicts"]
+        causes = {}
+        members = {}
 
-        top = max(causes, key=causes.get)
-        parts.append(f"limit {top} {100.0 * causes[top] / total:.0f}%")
+        for name, n in session["verdicts"].items():
+            if name in SYMPTOM_VERDICTS:
+                continue
 
-        summary = [c("  ".join(parts), DIM)]
+            resource = VERDICT_RESOURCE.get(name, name)
+            causes[resource] = causes.get(resource, 0) + n
+            members.setdefault(resource, {})[name] = n
+
+        if causes:
+            top = max(causes, key=causes.get)
+            label = top
+
+            # Name the verdict itself when one clearly owns the group.
+            # "serial-bound 41%" is a nudge to go parallelise; "host
+            # 25%" is the honest answer when two siblings are tied.
+            inner = members[top]
+            best = max(inner, key=inner.get)
+
+            if inner[best] >= GROUP_DOMINANT * causes[top]:
+                label = best
+
+            parts.append(f"limit {label} {100.0 * causes[top] / total:.0f}%")
+
+        text = "  ".join(parts)
+
+        # Everything here is dim context, so when it will not fit, drop
+        # the churn count rather than clipping a percentage mid-digit.
+        if churn and len(text) > INNER - 71:
+            parts.remove(churn)
+            text = "  ".join(parts)
+
+        summary = [c(text, DIM)]
 
     print(row(
         cell(c("BOTTLENECK", CYAN), 12),
@@ -1127,10 +1219,18 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
 
     print(c(RULE, CYAN))
 
-    print(
+    footer = (
         c("q  quit", DIM)
+        + c(f"    h  history {format_span(span)}", DIM)
         + c(f"    gpu {index}    {interval:g}s", DIM)
     )
+
+    if log_hint:
+        footer += c(f"    log off: {log_hint}", DIM)
+
+    print(footer)
+
+    return verdict, detail
 
 
 # ─────────────────────────────────────────────
@@ -1210,10 +1310,10 @@ def restore_keyboard(saved):
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved)
 
 
-def wait_for_quit(deadline):
+def wait_for_keys(deadline):
     """
     Sleep until `deadline`, discarding keyboard and scroll-wheel input.
-    Returns True as soon as q or Q is pressed.
+    Returns "quit" or "history" as soon as that key is pressed, else None.
     """
     if not sys.stdin.isatty():
         remaining = deadline - time.monotonic()
@@ -1221,7 +1321,7 @@ def wait_for_quit(deadline):
         if remaining > 0:
             time.sleep(remaining)
 
-        return False
+        return None
 
     fd = sys.stdin.fileno()
 
@@ -1229,7 +1329,7 @@ def wait_for_quit(deadline):
         remaining = deadline - time.monotonic()
 
         if remaining <= 0:
-            return False
+            return None
 
         ready, _, _ = select.select([fd], [], [], remaining)
 
@@ -1239,14 +1339,239 @@ def wait_for_quit(deadline):
             if not data:
                 # stdin closed: nothing more to read, just wait.
                 time.sleep(max(0, deadline - time.monotonic()))
-                return False
+                return None
 
             if b"q" in data or b"Q" in data:
-                return True
+                return "quit"
+
+            if b"h" in data or b"H" in data:
+                return "history"
 
 
 def _exit_on_signal(signum, frame):
     raise SystemExit(128 + signum)
+
+
+# ─────────────────────────────────────────────
+# SAMPLE LOG
+# ─────────────────────────────────────────────
+
+# On by default: when a run breaks at 3am, the useful question is what
+# the machine looked like in the minutes before, and nobody turns on
+# logging in advance. Kept honest by pruning old runs on startup, a hard
+# size cap, and never letting a write failure touch the dashboard.
+
+LOG_KEEP_DAYS = 7
+LOG_MAX_BYTES = 256 * 1024**2             # runaway guard, ~2 weeks at 1 Hz
+# Written once in the start record instead of on every sample: a third
+# of each line was otherwise the same constants, 86,400 times a day.
+LOG_STATIC = (
+    "gpu", "threads", "vram_total_mib", "power_limit_w", "ram_total_g",
+)
+
+LOG_PREFIX = "ktop-"
+LOG_SUFFIX = ".jsonl"
+
+
+def default_log_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state"
+    )
+
+    return os.path.join(base, "ktop")
+
+
+class SampleLog:
+    """
+    One JSONL record per frame, plus an event line whenever the set of
+    GPU processes changes.
+
+    Per-sample lines stay lean (pids only); command lines are written
+    once, on the event, so a day of samples does not repeat them 86,400
+    times. Any failure disables logging rather than interrupting the
+    dashboard.
+    """
+
+    def __init__(self, path, index):
+        self.path = path
+        self.index = index
+        self.handle = None
+        self.written = 0
+        self.failed = None
+        self.pids = set()
+        self.header = False
+
+    def start(self):
+        try:
+            directory = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(directory, exist_ok=True)
+
+            # Line buffered: a crash still leaves the last second on disk.
+            self.handle = open(self.path, "a", buffering=1)
+            self._link_latest(directory)
+        except OSError as error:
+            self.failed = error.strerror or "cannot write"
+
+        return self
+
+    def _link_latest(self, directory):
+        """`latest.jsonl` -> this run, so a log is findable without ls."""
+        link = os.path.join(directory, "latest" + LOG_SUFFIX)
+        temp = link + ".tmp"
+
+        try:
+            if os.path.islink(temp) or os.path.exists(temp):
+                os.unlink(temp)
+
+            os.symlink(os.path.abspath(self.path), temp)
+            os.replace(temp, link)
+        except OSError:
+            pass                           # a symlink is a convenience
+
+    def write(self, record):
+        if self.handle is None:
+            return
+
+        if self.written >= LOG_MAX_BYTES:
+            return
+
+        try:
+            line = json.dumps(record, separators=(",", ":")) + "\n"
+            self.handle.write(line)
+            self.written += len(line)
+
+            if self.written >= LOG_MAX_BYTES:
+                self.handle.write(
+                    json.dumps({"event": "size_cap", "bytes": self.written})
+                    + "\n"
+                )
+        except (OSError, TypeError, ValueError) as error:
+            self.failed = str(error)
+            self.close()
+
+    def write_sample(self, record):
+        """Emit the start record once, then samples without constants."""
+        if not self.header:
+            self.header = True
+            start = {"event": "start", "ktop": VERSION, "t": record.get("t")}
+            start.update(
+                {k: record[k] for k in LOG_STATIC if k in record}
+            )
+            self.write(start)
+
+        for key in LOG_STATIC:
+            record.pop(key, None)
+
+        self.write(record)
+
+    def note_processes(self, procs, when):
+        """Record command lines only when the process set changes."""
+        pids = {p[0] for p in procs}
+
+        if pids == self.pids:
+            return
+
+        self.pids = pids
+        self.write({
+            "t": when,
+            "event": "procs",
+            "procs": [
+                {"pid": pid, "vram_mib": mem, "sm_pct": sm, "cmd": cmd}
+                for pid, mem, cmd, sm in procs
+            ],
+        })
+
+    def close(self):
+        if self.handle is not None:
+            try:
+                self.handle.close()
+            except OSError:
+                pass
+
+            self.handle = None
+
+
+def sample_record(*, when, index, gpu, dcgm, cpu, cpu_max, cpu_pegged,
+                  threads, ram, io, procs, verdict, detail, session):
+    """
+    One flat record per sample: every input the classifier saw, plus the
+    verdict it reached. Flat and complete on purpose -- thresholds can
+    then be re-tuned against a recorded campaign instead of re-running it.
+    """
+    ram_used, ram_total = ram
+    read_bps, write_bps = io
+    throttle = (gpu or {}).get("throttle") or {}
+
+    record = {
+        "t": when,
+        "gpu": index,
+        "threads": threads,
+        "verdict": verdict,
+        "detail": detail,
+        "cpu_pct": round(cpu, 1),
+        "cpu_max_pct": round(cpu_max, 1),
+        "cpu_pegged": cpu_pegged,
+        "ram_used_g": round(ram_used, 2),
+        "ram_total_g": round(ram_total, 2),
+        "read_bps": int(read_bps),
+        "write_bps": int(write_bps),
+        "pids": sorted(p[0] for p in procs),
+    }
+
+    if session:
+        record["session_s"] = round(time.monotonic() - session["start"], 1)
+        record["smact_mean"] = round(
+            session["fed"] / max(1, session["total"]), 1
+        )
+        # Distinct GPU processes so far: a pipeline relaunching per unit
+        # of work pays its model load every time.
+        record["runs"] = len(session["pids"])
+
+    if gpu:
+        record.update({
+            "util_pct": gpu["util"],
+            "vram_used_mib": gpu["mem_used"],
+            "vram_total_mib": gpu["mem_total"],
+            "power_w": gpu["power"],
+            "power_limit_w": gpu["power_limit"],
+            "temp_c": gpu["temp"],
+            "clock_mhz": gpu["clock"],
+            "throttle_thermal": throttle.get("thermal"),
+            "throttle_power": throttle.get("power"),
+        })
+
+    if dcgm:
+        record.update({
+            "smact": round(dcgm["smact"], 2),
+            "smocc": round(dcgm["smocc"], 2),
+            "tensor": round(dcgm["tensor"], 2),
+            "dram": round(dcgm["dram"], 2),
+            "fp32": None if dcgm.get("fp32") is None else round(dcgm["fp32"], 2),
+        })
+
+    return record
+
+
+def prune_logs(directory, keep_days=LOG_KEEP_DAYS):
+    """Drop runs older than keep_days. Best effort, never fatal."""
+    cutoff = time.time() - keep_days * 86400
+
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+
+    for name in names:
+        if not (name.startswith(LOG_PREFIX) and name.endswith(LOG_SUFFIX)):
+            continue
+
+        path = os.path.join(directory, name)
+
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.unlink(path)
+        except OSError:
+            pass
 
 
 # ─────────────────────────────────────────────
@@ -1285,6 +1610,19 @@ def parse_args(argv=None):
         default=DEFAULT_GPU,
         metavar="INDEX",
         help=f"index of the GPU to monitor (default: {DEFAULT_GPU})",
+    )
+
+    parser.add_argument(
+        "--log",
+        metavar="PATH",
+        help="write one JSON record per sample here "
+             f"(default: {os.path.join(default_log_dir(), LOG_PREFIX + '<time>-<pid>' + LOG_SUFFIX)})",
+    )
+
+    parser.add_argument(
+        "--no-log",
+        action="store_true",
+        help="do not write a sample log",
     )
 
     args = parser.parse_args(argv)
@@ -1327,6 +1665,22 @@ def main(argv=None):
         )
         return 1
 
+    log = None
+
+    if not args.no_log:
+        path = args.log
+
+        if not path:
+            directory = default_log_dir()
+            prune_logs(directory)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            path = os.path.join(
+                directory,
+                f"{LOG_PREFIX}{stamp}-gpu{index}-{os.getpid()}{LOG_SUFFIX}",
+            )
+
+        log = SampleLog(path, index).start()
+
     # DCGM connects in the background; the dashboard never waits on it.
     # Missing or unreachable DCGM is not fatal; the dashboard says so.
     dcgm_stream = DcgmStream(index, args.interval)
@@ -1353,11 +1707,13 @@ def main(argv=None):
     saved_tty = quiet_keyboard()
 
     history = {"cpu": [], "smact": []}
+    bucket = SPARK_BUCKETS[0]
     session = {
         "start": time.monotonic(),
         "fed": 0,
         "total": 0,
         "verdicts": {},
+        "pids": set(),
     }
 
     try:
@@ -1387,33 +1743,66 @@ def main(argv=None):
             for series in history.values():
                 del series[:-HISTORY_LEN]
 
+            procs = gpu_processes(index)
+            gpu = gpu_stats(index)
+            ram = memory_stats()
+
             frame = io.StringIO()
 
             with contextlib.redirect_stdout(frame):
-                draw(
+                verdict, detail = draw(
                     cpu=cpu,
                     threads=threads,
-                    ram=memory_stats(),
-                    gpu=gpu_stats(index),
+                    ram=ram,
+                    gpu=gpu,
                     dcgm=dcgm,
                     io=(read_bps, write_bps),
                     index=index,
                     interval=args.interval,
                     dcgm_hint=dcgm_hint,
-                    procs=gpu_processes(index),
+                    procs=procs,
                     history=history,
                     wide=terminal_size()[0] >= WIDE_WIDTH,
                     cpu_max=cpu_max,
                     cpu_pegged=cpu_pegged,
                     session=session,
+                    log_hint=log.failed if log else None,
+                    bucket=bucket,
                 )
 
             show_frame(frame.getvalue())
 
+            if log:
+                now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                log.note_processes(procs, now)
+                log.write_sample(sample_record(
+                    when=now,
+                    index=index,
+                    gpu=gpu,
+                    dcgm=dcgm,
+                    cpu=cpu,
+                    cpu_max=cpu_max,
+                    cpu_pegged=cpu_pegged,
+                    threads=threads,
+                    ram=ram,
+                    io=(read_bps, write_bps),
+                    procs=procs,
+                    verdict=verdict,
+                    detail=detail,
+                    session=session,
+                ))
+
             # Wait out the rest of the interval, swallowing any input;
-            # q quits.
-            if wait_for_quit(start + args.interval):
+            # q quits, h widens the history each glyph covers.
+            action = wait_for_keys(start + args.interval)
+
+            if action == "quit":
                 break
+
+            if action == "history":
+                bucket = SPARK_BUCKETS[
+                    (SPARK_BUCKETS.index(bucket) + 1) % len(SPARK_BUCKETS)
+                ]
 
     except (KeyboardInterrupt, SystemExit):
         pass
@@ -1421,6 +1810,9 @@ def main(argv=None):
     finally:
         dcgm_stream.stop()
         restore_keyboard(saved_tty)
+
+        if log:
+            log.close()
 
         # Restore formatting, cursor and the original screen
         sys.stdout.write(RESET + WRAP_ON + CURSOR_SHOW + ALT_SCREEN_OFF)

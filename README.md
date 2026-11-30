@@ -72,6 +72,11 @@ wrapping. Keystrokes and the scroll wheel are ignored rather than echoed over th
 dashboard. Press `q` (or `Ctrl-C`) to quit; your previous terminal
 contents come back.
 
+Press `h` to widen the history each sparkline glyph covers -- 1s, 5s then
+15s per glyph, so the same line spans 16s, 80s or 4 minutes. Useful when a
+pipeline cycles more slowly than the default window can show. The footer
+says which span you are on.
+
 Or install manually:
 
 ```bash
@@ -183,9 +188,19 @@ sudo systemctl enable --now nvidia-dcgm
 **The wide layout summarises the session.** The live verdict is deliberately
 per-sample — a multi-phase job really is memory-bound in one phase and
 compute-bound in the next — so beside it the wide layout adds
-`18m  fed 0%  limit serial-bound 8%`: how long ktop has been watching, how
-often the GPU had any work at all (`fed`, the number you are trying to move),
-and what was limiting it. `limit` skips `idle` and `underutilized`, because
+`18m  fed 0%  14 runs  limit host 25%`: how long ktop has been
+watching, how often the GPU had any work at all (`fed`, the number you are
+trying to move), how many distinct GPU processes it has seen, and what was
+limiting it. `14 runs` appears only when more than one process has come and
+gone -- a pipeline that shells out per unit of work pays its model load every
+time, which shows up as a low `fed` with nothing else obviously wrong.
+
+`limit` names the **resource**, not the verdict: `GPU`, `VRAM`, `host`, `disk`,
+`clocks` or `launch gaps`. Over minutes the useful question is where to look,
+and grouping stops two siblings that mean the same thing at this level
+(`serial-bound` and `cpu-bound` are both the host) from splitting the vote and
+reporting a 13% plurality as if it were the limit. Which flavour it is stays
+on the live verdict beside it. `limit` skips `idle` and `underutilized`, because
 "the GPU was idle" is a symptom you can already see, but its share is always
 of the whole session, so a rare cause never reads as the common case.
 
@@ -200,6 +215,36 @@ busiest core, so those two cases are one glance apart, and `BOTTLENECK` uses
 it rather than guessing from the total. `xN` counts cores at >=90% in the
 sample window, so a process the scheduler migrates between cores can read
 lower than the number of busy threads.
+
+## Logs
+
+`ktop` writes one JSON record per sample, on by default:
+
+```text
+~/.local/state/ktop/ktop-<date>-<time>-gpu<N>-<pid>.jsonl
+~/.local/state/ktop/latest.jsonl -> the current run
+```
+
+Each line carries every input the classifier saw plus the verdict it reached,
+so a run can be replayed afterwards -- including asking what a different
+threshold would have said, without re-running the job. Command lines are
+written once per process change rather than on every sample, as `{"event":
+"procs", ...}` lines.
+
+```bash
+ktop --log run.jsonl     # somewhere specific
+ktop --no-log            # off
+```
+
+About 45 MB per day at the default 1 s interval (measured, not estimated).
+Constants -- core count, VRAM and RAM totals, power limit -- are written once
+in a `{"event": "start"}` record rather than on every line. Runs older than 7 days are
+pruned at startup, and a single run stops at 256 MB. A log that cannot be
+written never interrupts the dashboard -- the footer says `log off: <reason>`
+and `ktop` carries on.
+
+Note that records include the command lines of processes using the GPU, which
+contain whatever paths and arguments they were launched with.
 
 ## Bottleneck classification
 
@@ -263,6 +308,35 @@ workload, not as evidence of a bottleneck.
 - **Red** — warning conditions
 
 The goal is to make bottlenecks visually obvious without needing to read every number.
+
+## Tests
+
+```bash
+python3 test_ktop.py
+```
+
+40 tests, standard library only, no GPU required. They cover the parts that
+break silently: row widths in both layouts under worst-case values (one
+character too wide breaks the whole box), the classifier's verdict table,
+the `nvidia-smi` and DCGM parsers, and the log's shape.
+
+## Calibrating the thresholds
+
+```bash
+python3 calibrate.py ~/.local/state/ktop/*.jsonl
+```
+
+Reads sample logs and reports, for each threshold, whether recorded samples
+actually fall on both sides of it and how many sit close enough that nudging
+it would flip verdicts. A threshold crowded with samples is a flickering
+verdict; one that is never crossed is an untested guess.
+
+Against ~48 minutes of recorded runs, `SMACT_IDLE`, `SMACT_LOW`,
+`SMACT_BUSY`, `SMOCC_LOW` and `CORE_PINNED` all sit in distribution valleys
+with <=1% of samples within +/-2. `FP32_BUSY` did not -- it sat on the edge
+of a 769-sample mode with 22% of samples within +/-2 -- and moved from 30 to
+20, the middle of the valley. `TENSOR_BOUND`, `DRAM_BOUND`, `IO_BOUND` and
+the throttle verdicts remain guesses: no recorded workload crossed them.
 
 ## Status
 
