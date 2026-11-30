@@ -915,6 +915,7 @@ SYMPTOM_VERDICTS = ("idle", "underutilized", "unavailable")
 # near-tied siblings (serial-bound 13%, cpu-bound 12%) from splitting
 # the vote and reporting a 13% plurality as "the limit".
 GROUP_DOMINANT = 0.7      # one verdict owning its resource group
+RATIO_MIN = 15.0          # runner-up worth naming beside the limit
 
 VERDICT_RESOURCE = {
     "gpu-compute": "GPU",
@@ -1161,7 +1162,7 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
             parts.append(churn)
 
         # Name the limit by resource, ignoring verdicts that only
-        # restate the symptom. The share is of the whole session, so a
+        # restate the symptom. Shares are of the whole session, so a
         # rare cause never reads as if it were the common case.
         causes = {}
         members = {}
@@ -1174,35 +1175,65 @@ def draw(cpu, threads, ram, gpu, dcgm, io, index, interval, dcgm_hint=None,
             causes[resource] = causes.get(resource, 0) + n
             members.setdefault(resource, {})[name] = n
 
-        if causes:
-            top = max(causes, key=causes.get)
-            label = top
-
-            # Name the verdict itself when one clearly owns the group.
-            # "serial-bound 41%" is a nudge to go parallelise; "host
-            # 25%" is the honest answer when two siblings are tied.
-            inner = members[top]
+        def label_for(resource):
+            """Name the verdict when one clearly owns its group."""
+            inner = members[resource]
             best = max(inner, key=inner.get)
 
-            if inner[best] >= GROUP_DOMINANT * causes[top]:
-                label = best
+            if inner[best] >= GROUP_DOMINANT * causes[resource]:
+                return best
 
-            parts.append(f"limit {label} {100.0 * causes[top] / total:.0f}%")
+            return resource
 
-        text = "  ".join(parts)
+        limit = ""
+        runner = ""
+
+        if causes:
+            ranked = sorted(causes.items(), key=lambda kv: -kv[1])
+            top, n = ranked[0]
+            limit = f"limit {label_for(top)} {100.0 * n / total:.0f}%"
+
+            # A job that alternates has no single answer, and the split
+            # is the sentence worth reading: "host 45% / GPU 33%" says
+            # the GPU was properly busy a third of the time, which one
+            # number cannot.
+            if len(ranked) > 1:
+                second, m = ranked[1]
+                share = 100.0 * m / total
+
+                if share >= RATIO_MIN:
+                    # Resource name, not the verdict: the primary says
+                    # what to go fix, the runner-up is context for how
+                    # much of the session it was not the problem.
+                    runner = f" / {second} {share:.0f}%"
 
         # Everything here is dim context, so when it will not fit, drop
-        # the churn count rather than clipping a percentage mid-digit.
-        if churn and len(text) > INNER - 71:
-            parts.remove(churn)
-            text = "  ".join(parts)
+        # pieces by value rather than clipping a percentage mid-digit:
+        # the churn count first, then the runner-up.
+        budget = INNER - 68
+
+        for keep_churn, keep_runner in ((1, 1), (0, 1), (0, 0)):
+            items = list(parts)
+
+            if churn and not keep_churn:
+                items.remove(churn)
+
+            if limit:
+                items.append(limit + (runner if keep_runner else ""))
+
+            text = "  ".join(items)
+
+            if len(text) <= budget:
+                break
 
         summary = [c(text, DIM)]
 
     print(row(
         cell(c("BOTTLENECK", CYAN), 12),
-        cell(c(verdict, verdict_color), 20),
-        cell(c(detail, DIM), 38),
+        # Sized to the longest verdict (17) and detail (36) plus a
+        # gutter; the columns reclaimed go to the summary beside them.
+        cell(c(verdict, verdict_color), 18),
+        cell(c(detail, DIM), 37),
         *summary,
     ))
 

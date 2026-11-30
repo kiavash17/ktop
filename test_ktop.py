@@ -462,6 +462,65 @@ class TestSampleLog(unittest.TestCase):
             self.assertTrue(os.path.exists(other))
 
 
+class TestSummary(unittest.TestCase):
+    """The session line beside the live verdict (wide layout only)."""
+
+    def summary(self, verdicts, total, runs=1):
+        session = {
+            "start": k.time.monotonic() - 720,
+            "fed": 71.0 * total,
+            "total": total,
+            "verdicts": dict(verdicts),
+            "pids": set(range(runs)),
+        }
+        lines = render(**frame_args(wide=True, session=session))
+        row = next(line for line in lines if "BOTTLENECK" in line)
+
+        self.assertEqual(len(row), k.WIDE_WIDTH)      # never overflow
+
+        return row
+
+    def test_names_the_runner_up_when_it_is_a_real_share(self):
+        """An alternating job has no single answer; the split is it."""
+        row = self.summary({"sync-bound": 400, "gpu-compute": 314}, 714)
+        self.assertIn("limit sync-bound 56% / GPU 44%", row)
+
+    def test_omits_a_marginal_runner_up(self):
+        row = self.summary({"serial-bound": 600, "gpu-compute": 60}, 1000)
+        self.assertIn("limit serial-bound 60%", row)
+        self.assertNotIn("/", row.split("limit")[1])
+
+    def test_runner_up_uses_the_resource_not_the_verdict(self):
+        """Verdict names are long enough to push the line over budget."""
+        row = self.summary({"serial-bound": 1581, "gpu-compute": 1169}, 2750)
+        self.assertIn("/ GPU", row)
+        self.assertNotIn("gpu-compute", row.split("limit")[1])
+
+    def test_siblings_group_instead_of_splitting_the_vote(self):
+        """serial-bound 13% and cpu-bound 12% are both the host."""
+        row = self.summary(
+            {"serial-bound": 86, "cpu-bound": 79, "underutilized": 400}, 660
+        )
+        self.assertIn("limit host 25%", row)
+
+    def test_churn_is_dropped_before_the_runner_up(self):
+        """Both are dim context; the split is worth more than the count."""
+        row = self.summary(
+            {"sync-bound": 450, "occupancy-limited": 400}, 900, runs=132
+        )
+        self.assertIn("/", row)
+        self.assertNotIn("132 runs", row)
+
+    def test_no_summary_in_the_compact_layout(self):
+        session = {
+            "start": k.time.monotonic() - 720, "fed": 100.0, "total": 2,
+            "verdicts": {"gpu-compute": 2}, "pids": {1},
+        }
+        lines = render(**frame_args(wide=False, session=session))
+        row = next(line for line in lines if "BOTTLENECK" in line)
+        self.assertNotIn("limit", row)
+
+
 class TestSession(unittest.TestCase):
     """Headless runs must keep the same running totals as drawn ones."""
 

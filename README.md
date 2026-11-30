@@ -188,10 +188,13 @@ sudo systemctl enable --now nvidia-dcgm
 **The wide layout summarises the session.** The live verdict is deliberately
 per-sample — a multi-phase job really is memory-bound in one phase and
 compute-bound in the next — so beside it the wide layout adds
-`18m  fed 0%  14 runs  limit host 25%`: how long ktop has been
-watching, how often the GPU had any work at all (`fed`, the number you are
-trying to move), how many distinct GPU processes it has seen, and what was
-limiting it. `14 runs` appears only when more than one process has come and
+`18m  smact 71%  14 runs  limit serial-bound 46% / GPU 33%`: how long ktop has been
+watching, mean SMACT over the session (the number you are trying to move),
+how many distinct GPU processes it has seen, and what was limiting it --
+with the runner-up beside it when the session genuinely alternated. A job
+that is half-fed has no single answer, and `serial-bound 46% / GPU 33%` is
+the sentence you want: the host was the limit for just under half of it,
+and the GPU was properly busy for a third. `14 runs` appears only when more than one process has come and
 gone -- a pipeline that shells out per unit of work pays its model load every
 time, which shows up as a low `fed` with nothing else obviously wrong.
 
