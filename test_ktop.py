@@ -18,6 +18,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import unittest
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
@@ -806,6 +807,39 @@ class TestCli(unittest.TestCase):
         self.assertFalse(args.no_log)
         self.assertFalse(args.headless)
 
+
+
+class TestDcgmAppearsLater(unittest.TestCase):
+    """DCGM installed after ktop started must still be picked up."""
+
+    def test_stream_starts_without_dcgmi_and_finds_it_later(self):
+        found = []
+        real_which = k.shutil.which
+        real_absent = k.DCGM_ABSENT_RETRY
+        present = {"dcgmi": False}
+
+        k.shutil.which = lambda name: (
+            "/usr/bin/dcgmi" if name == "dcgmi" and present["dcgmi"] else None)
+        k.DCGM_ABSENT_RETRY = 0.1
+
+        stream = k.DcgmStream(0, 1.0)
+        stream._reachable = lambda: (found.append(True), False)[1]
+        stream._try_start_hostengine = lambda: None
+
+        try:
+            stream.start()
+            time.sleep(0.3)
+            self.assertEqual(stream.latest()[1], "dcgmi not installed")
+            self.assertEqual(found, [])
+
+            present["dcgmi"] = True
+            time.sleep(0.5)
+            self.assertTrue(found, "never looked for the host engine")
+        finally:
+            stream.stop()
+            stream.thread.join(timeout=2)
+            k.shutil.which = real_which
+            k.DCGM_ABSENT_RETRY = real_absent
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

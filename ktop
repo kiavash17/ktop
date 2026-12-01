@@ -20,7 +20,7 @@ import threading
 import time
 import tty
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 DEFAULT_INTERVAL = 1.0
 DEFAULT_GPU = 0
@@ -386,6 +386,7 @@ def fmt_pair(used, total, suffix):
 DCGM_FIELDS = "1002,1003,1004,1005,1007"   # SMACT SMOCC TENSOR DRAM FP32
 DCGM_PROBE_TIMEOUT = 3                # seconds for any one-shot dcgmi call
 DCGM_RETRY_DELAY = 5                  # seconds between reconnect attempts
+DCGM_ABSENT_RETRY = 30                # seconds between looks for dcgmi itself
 
 
 def parse_dmon_line(line, index=None):
@@ -460,9 +461,11 @@ class DcgmStream:
         self.thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self):
+        # Always start: dcgmi may be installed after ktop is. A headless
+        # sampler started on a fresh VM before DCGM went in used to log no
+        # SMACT for its whole life; now it picks DCGM up when it appears.
         if not shutil.which("dcgmi"):
             self.hint = "dcgmi not installed"
-            return
 
         self.thread.start()
 
@@ -516,6 +519,13 @@ class DcgmStream:
         """True if the host engine answers within DCGM_PROBE_TIMEOUT."""
         return self._run_quiet(["dcgmi", "discovery", "-l"]) == 0
 
+    def _sleep(self, seconds):
+        """Sleep, but wake promptly when stop() is called."""
+        end = time.monotonic() + seconds
+
+        while not self.stopping and time.monotonic() < end:
+            time.sleep(min(0.5, end - time.monotonic()))
+
     def _set_hint(self, hint):
         with self.lock:
             self.samples = {}
@@ -533,6 +543,11 @@ class DcgmStream:
         tried_hostengine = False
 
         while not self.stopping:
+            if not shutil.which("dcgmi"):
+                self._set_hint("dcgmi not installed")
+                self._sleep(DCGM_ABSENT_RETRY)
+                continue
+
             if not self._reachable():
                 if not tried_hostengine:
                     tried_hostengine = True
@@ -540,14 +555,14 @@ class DcgmStream:
                     continue
 
                 self._set_hint("run: sudo nv-hostengine")
-                time.sleep(DCGM_RETRY_DELAY)
+                self._sleep(DCGM_RETRY_DELAY)
                 continue
 
             self._stream()
 
             if not self.stopping:
                 self._set_hint("DCGM stream ended — reconnecting")
-                time.sleep(DCGM_RETRY_DELAY)
+                self._sleep(DCGM_RETRY_DELAY)
 
     def _stream(self):
         try:

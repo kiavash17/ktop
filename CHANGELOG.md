@@ -4,6 +4,15 @@ Notable changes per release. **Changed** entries are behaviour that differs
 from the previous version — read those before updating, since the one-line
 installer tracks `main`.
 
+## 0.3.2 — 2026-12-01
+
+### Fixed
+- **DCGM installed after ktop started is picked up.** If `dcgmi` was missing
+  at start, ktop gave up on DCGM for the life of the process, so a headless
+  sampler started on a fresh VM before DCGM went in logged no SMACT, SMOCC,
+  TENSOR or DRAM until restarted. It now looks for `dcgmi` every 30 s.
+- Stopping no longer waits out a DCGM retry sleep.
+
 ## 0.3.1 — 2026-11-30
 
 ### Fixed
