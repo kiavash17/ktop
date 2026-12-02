@@ -4,6 +4,20 @@ Notable changes per release. **Changed** entries are behaviour that differs
 from the previous version — read those before updating, since the one-line
 installer tracks `main`.
 
+## 0.4.0 — 2026-12-02
+
+### Changed
+- **Many pegged cores on a box with spare CPU now read `serial-bound`, not
+  `cpu-bound`**, with the count in the detail
+  (`10 processes each pegging one core`). The machine-wide saturation test
+  runs first, so reaching this branch already means the box has CPU to
+  spare — cores pegged anyway are processes that cannot use more than one
+  each, not a shortage. The old label pointed at the wrong fix: a real
+  campaign read `cpu-bound` with 12 of 48 cores busy and went looking for
+  more CPU, when each of its 10 Boltz processes was pinned on a single host
+  thread and the actual fix was to put more work on each card. Measured on
+  that box: one process reached SMACT 32% / SMOCC 9%, two reached 76% / 44%.
+
 ## 0.3.2 — 2026-12-01
 
 ### Fixed

@@ -20,7 +20,7 @@ import threading
 import time
 import tty
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 
 DEFAULT_INTERVAL = 1.0
 DEFAULT_GPU = 0
@@ -895,9 +895,17 @@ def classify(gpu, dcgm, cpu, threads, io, cpu_max=0.0, cpu_pegged=0,
     # Exact, not inferred from the total: cores maxed while the rest sit
     # idle is host-side work, however many cores the box has. MAXCORE
     # already shows how many are pegged, so the detail names the cause.
+    #
+    # Note where this sits: the machine-wide saturation test above has
+    # already failed, so the box has CPU to spare. Cores pegged anyway means
+    # processes that cannot use more than one each -- N serial feed loops,
+    # not a shortage. Calling that "cpu-bound" sent a real campaign looking
+    # for more cores while 36 of 48 sat idle; the fix was to put more work on
+    # each card. Name the count so the reading is checkable against MAXCORE.
     if cpu_max >= CORE_PINNED:
         if cpu_pegged > 1:
-            return "cpu-bound", "host-side work is the limit", YELLOW
+            return ("serial-bound",
+                    f"{cpu_pegged} processes each pegging one core", YELLOW)
 
         # One core flat out beside idle ones is a different problem from
         # a busy machine: it is a serial section, not a shortage of CPU.

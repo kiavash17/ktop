@@ -335,11 +335,26 @@ class TestClassify(unittest.TestCase):
             "serial-bound",
         )
 
-    def test_several_pegged_cores_are_not_serial(self):
+    def test_several_pegged_cores_on_a_box_with_spare_cpu_are_serial(self):
+        """
+        Nine cores pegged out of 48 is nine processes that cannot use more
+        than one each, not a machine out of CPU. Calling it "cpu-bound" sent
+        a real campaign looking for more cores while 36 sat idle; the fix was
+        to put more work on each card.
+        """
+        verdict, detail, _ = k.classify(
+            gpu=dict(GPU), dcgm=dict(DCGM, smact=20.0), cpu=900.0,
+            threads=40, io=(0, 0), cpu_max=100.0, cpu_pegged=9)
+
+        self.assertEqual(verdict, "serial-bound")
+        self.assertIn("9 processes", detail)
+
+    def test_a_box_actually_out_of_cpu_is_still_cpu_bound(self):
+        """Machine-wide saturation is tested first and still wins."""
         self.assertEqual(
             self.verdict(
                 dcgm=dict(DCGM, smact=20.0),
-                cpu=900.0, cpu_max=100.0, cpu_pegged=9,
+                cpu=4600.0, cpu_max=100.0, cpu_pegged=46,
             ),
             "cpu-bound",
         )
